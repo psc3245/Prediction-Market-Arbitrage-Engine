@@ -26,6 +26,7 @@ class ProcessedMarket:
     cands: list[str]
     rest: list[str]
     keyword_group_ids: set[int]
+    professional_matchup: tuple[str, str] | None
 
     def __eq__(self, other):
         if not isinstance(other, ProcessedMarket):
@@ -66,13 +67,16 @@ class MarketPreprocessor:
         rest = self.get_whats_left(market.match_key, deadline, cands)
 
         keyword_group_ids = self.get_keyword_group_ids(market.match_key)
+        
+        professional_matchup = self.check_professional_matchup(market.match_key)
 
         return ProcessedMarket(
             market=market,
             deadline=deadline,
             cands=cands,
             rest=rest,
-            keyword_group_ids=keyword_group_ids
+            keyword_group_ids=keyword_group_ids,
+            professional_matchup=professional_matchup
         )
 
     def normalize_text(self, text: str) -> str:
@@ -328,6 +332,64 @@ class MarketPreprocessor:
 
         return group_ids
     
+    def check_professional_matchup(self, question):
+        text = self.normalize_text(question)
+
+        leagues = [
+            ("NFL", constants.NFL_TEAMS),
+            ("NBA", constants.NBA_TEAMS),
+            ("MLB", constants.MLB_TEAMS),
+            ("NHL", constants.NHL_TEAMS),
+        ]
+
+        matches = []
+
+        for league_name, league in leagues:
+            for team, aliases in league.items():
+                matched = False
+
+                for alias in aliases:
+                    if not re.search(rf"\b{re.escape(alias)}\b", text):
+                        continue
+
+                    if alias in constants.AMBIGUOUS_ALIASES:
+                        if not any(
+                            other != alias and re.search(rf"\b{re.escape(other)}\b", text)
+                            for other in aliases
+                        ):
+                            continue
+
+                    matched = True
+                    break
+
+                if matched:
+                    matches.append((league_name, team))
+
+        seen = set()
+        deduped = []
+        for league, team in matches:
+            if team not in seen:
+                deduped.append((league, team))
+                seen.add(team)
+
+        if not deduped:
+            return None
+
+        if len(deduped) == 1:
+            return None
+
+        if len(deduped) == 2:
+            if deduped[0][0] != deduped[1][0]:
+                return None
+            return (deduped[0][1], deduped[1][1])
+
+        leagues_found = {league for league, _ in deduped}
+        if len(leagues_found) != 1:
+            return None
+
+        return None
+       
+    
 class LookupTable:
 
     def __init__(self):
@@ -336,6 +398,10 @@ class LookupTable:
 
         self.kalshi_by_keyword_group = defaultdict(list)
         self.pm_by_keyword_group = defaultdict(list)
+        
+        self.kalshi_pro_matchup = defaultdict(list)
+        self.pm_pro_matchup = defaultdict(list)
+        
 
     # Single entry point.
     def add(self, market: ProcessedMarket):
@@ -350,6 +416,9 @@ class LookupTable:
 
         for group_id in market.keyword_group_ids:
             self.kalshi_by_keyword_group[group_id].append(market)
+            
+        if market.professional_matchup:
+            self.kalshi_pro_matchup[self.normalize_teams_names(market.professional_matchup)].append(market)
 
     def pm_add(self, market: ProcessedMarket):
         for cand in market.cands:
@@ -357,6 +426,9 @@ class LookupTable:
 
         for group_id in market.keyword_group_ids:
             self.pm_by_keyword_group[group_id].append(market)
+            
+        if market.professional_matchup:
+            self.pm_pro_matchup[self.normalize_teams_names(market.professional_matchup)].append(market)
             
     def normalize_entity(self, entity: str) -> str:
         entity = entity.lower()
@@ -457,3 +529,12 @@ class LookupTable:
         )
 
         return ret
+    
+    def lookup_by_pro_matchup(self, market: ProcessedMarket):
+        if market.professional_matchup is None:
+            return []
+        pass
+    
+    def normalize_teams_names(self, teams: tuple[str, str]) -> tuple[str, str]:
+        # do something here
+        return teams
