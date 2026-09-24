@@ -1,7 +1,7 @@
-from matcher.util.match_markets import CandidatePairGenerator, LLM_Verifier
-from matcher.util.market_processor import MarketPreprocessor, LookupTable
-from matcher.market_collection.kalshi_client import KalshiClient
-from matcher.market_collection.pm_client import PMClient
+from util.match_markets import CandidatePairGenerator, LLM_Verifier
+from util.market_processor import MarketPreprocessor, LookupTable
+from market_collection.kalshi_client import KalshiClient
+from market_collection.pm_client import PMClient
 import spacy
 
 

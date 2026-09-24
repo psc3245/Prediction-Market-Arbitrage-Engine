@@ -1,4 +1,4 @@
-from matcher.generate_pairs import match, match_batch
+from generate_pairs import match, match_batch
 import asyncio
 import time
 

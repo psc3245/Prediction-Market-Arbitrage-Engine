@@ -1,4 +1,4 @@
-from matcher.models import MarketClient, Market
+from models import MarketClient, Market
 from datetime import datetime
 import httpx
 import asyncio
