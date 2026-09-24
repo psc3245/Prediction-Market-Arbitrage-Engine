@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import re
 from datetime import date
 from collections import defaultdict
-import util.constants as constants
+import matcher.util.constants as constants
 
 
 class MarketType(Enum):

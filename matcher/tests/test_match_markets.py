@@ -8,7 +8,7 @@ import spacy
 ROOT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT_DIR))
 
-from util.match_markets import CandidatePairGenerator, LLM_Verifier
+from matcher.util.match_markets import CandidatePairGenerator, LLM_Verifier
 
 nlp = spacy.load("en_core_web_lg")
 

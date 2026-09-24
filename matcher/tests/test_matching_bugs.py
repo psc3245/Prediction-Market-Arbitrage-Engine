@@ -20,8 +20,8 @@ import spacy
 ROOT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT_DIR))
 
-from util.match_markets import CandidatePairGenerator
-from util.market_processor import MarketPreprocessor, LookupTable
+from matcher.util.match_markets import CandidatePairGenerator
+from matcher.util.market_processor import MarketPreprocessor, LookupTable
 
 nlp = spacy.load("en_core_web_lg")
 
@@ -237,7 +237,7 @@ def test_indexing_pipeline_entities_are_not_a_subset_of_verifier_entities():
 # does. The LLM prompt ends up noisier than intended.
 # ----------------------------------------------------------------------
 def test_get_whats_left_implementations_agree_after_noise_word_filtering():
-    import util.constants as constants
+    import matcher.util.constants as constants
 
     question = "Will the Fed cut interest rates before September?"
 
