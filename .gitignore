@@ -1,0 +1,47 @@
+# Prediction-Market-Arbitrage-Engine
+# Lives at the repo root, covering engine/ (C#/.NET) and matcher/ (Python).
+
+# ---------- .NET build output (engine/) ----------
+bin/
+obj/
+*.user
+*.suo
+*.nupkg
+TestResults/
+*.trx
+*.coverage
+*.coveragexml
+
+# ---------- Rider / JetBrains ----------
+.idea/
+*.sln.iml
+
+# ---------- Python (matcher/) ----------
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# ---------- Secrets and local config ----------
+.env
+.env.*
+!.env.example
+appsettings.Development.json
+appsettings.Local.json
+secrets.json
+*.pem
+*.key
+
+# ---------- Local runtime data ----------
+# Matcher -> engine handoff output, snapshots, logs.
+# NOT ignored on purpose: fixtures/ (raw API captures the tests depend on)
+data/
+*.log
+logs/
+
+# ---------- OS junk ----------
+.DS_Store
