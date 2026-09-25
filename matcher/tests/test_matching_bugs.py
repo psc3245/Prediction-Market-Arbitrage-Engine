@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT_DIR))
 
 from util.match_markets import CandidatePairGenerator
 from util.market_processor import MarketPreprocessor, LookupTable
+import util.text_extraction as text_extraction
 
 nlp = spacy.load("en_core_web_lg")
 
@@ -61,7 +62,7 @@ QUALIFIER_PROXIMITY_TESTS = [
 
 @pytest.mark.parametrize("question, expected", QUALIFIER_PROXIMITY_TESTS)
 def test_deadline_qualifier_matches_word_nearest_the_date(question, expected):
-    qualifier, deadline, _ = gen.get_deadline(question)
+    qualifier, deadline, _ = text_extraction.get_deadline(question)
     assert (qualifier, deadline) == expected, (
         "get_deadline picks the qualifier by scanning the whole sentence "
         "for 'before'/'by'/'after' in that fixed priority order, not by "
@@ -76,11 +77,11 @@ def test_deadline_qualifier_matches_word_nearest_the_date(question, expected):
 # year instead of the following year.
 # ----------------------------------------------------------------------
 def test_this_month_deadline_rolls_over_year_in_december():
-    with mock.patch("util.match_markets.date") as mock_date:
+    with mock.patch("util.text_extraction.date") as mock_date:
         mock_date.today.return_value = date(2026, 12, 15)
         mock_date.side_effect = lambda *a, **kw: date(*a, **kw)
 
-        result = gen.get_deadline("Will the announcement come this month?")
+        result = text_extraction.get_deadline("Will the announcement come this month?")
 
     qualifier, deadline, _ = result
     assert deadline == "01-01-2027", (
@@ -102,7 +103,7 @@ FAR_FUTURE_YEAR_TESTS = [
 
 @pytest.mark.parametrize("question", FAR_FUTURE_YEAR_TESTS)
 def test_explicit_future_year_outside_hardcoded_list_is_still_recognized(question):
-    result = gen.get_deadline(question)
+    result = text_extraction.get_deadline(question)
     assert result is not None, (
         "constants.YEARS only lists 2026-2028, so any explicitly stated "
         "year beyond that silently fails to parse as a deadline at all "
@@ -154,8 +155,8 @@ def test_deadlines_match_accepts_genuinely_overlapping_before_after_windows():
     # "before Sept 2" covers ... through Sept 1.
     # "after Aug 30" covers Aug 31 onward.
     # These overlap on Aug 31 - Sept 1, so they should be compatible.
-    d1 = gen.get_deadline("Will it happen before September 2, 2026?")
-    d2 = gen.get_deadline("Will it happen after August 30, 2026?")
+    d1 = text_extraction.get_deadline("Will it happen before September 2, 2026?")
+    d2 = text_extraction.get_deadline("Will it happen after August 30, 2026?")
 
     result = gen.deadlines_match(d1[0], d1[1], d2[0], d2[1])
     assert result is True, (
@@ -180,8 +181,10 @@ def test_lookup_table_surfaces_matches_the_verifier_would_confirm():
 
     # Sanity check: the final verifier's own team-matching logic agrees
     # these describe the same matchup.
-    assert gen.check_professional_matchup(pm_q) and gen.check_professional_matchup(k_q)
-    assert set(gen.check_professional_matchup(pm_q)) == set(gen.check_professional_matchup(k_q))
+    pm_teams = text_extraction.check_professional_matchup(pm_q)
+    k_teams = text_extraction.check_professional_matchup(k_q)
+    assert pm_teams and k_teams
+    assert set(pm_teams) == set(k_teams)
 
     m_pm = pre.preprocess(FakeOldMarket("polymarket", "P1", pm_q))
     m_k = pre.preprocess(FakeOldMarket("kalshi", "K1", k_q))
@@ -202,53 +205,80 @@ def test_lookup_table_surfaces_matches_the_verifier_would_confirm():
 
 
 # ----------------------------------------------------------------------
-# Bug 7: entity extraction is done by two different spaCy pipelines
-# that disagree with each other:
-#   - CandidatePairGenerator.get_candidates uses en_core_web_lg, no
-#     length filter. Used at final-verification time.
-#   - MarketPreprocessor.get_candidates uses en_core_web_sm, filters
-#     out anything shorter than MIN_ENTITY_LENGTH (3 chars). Used to
-#     build the LookupTable index that decides what's even considered.
-# Short-but-meaningful entities the final verifier's model would catch
-# can be silently dropped at the indexing stage.
+# Bug 7 (regression guard): entity extraction used to be done by two
+# different pipelines that disagreed. It now lives in one place
+# (text_extraction.get_candidates), so short-but-meaningful entities must
+# be found there for both indexing and verification.
 # ----------------------------------------------------------------------
-def test_indexing_pipeline_entities_are_not_a_subset_of_verifier_entities():
+def test_entity_extraction_finds_short_entities():
     question = "Will the EU regulate AI this year?"
 
-    verifier_cands = set(gen.get_candidates(question))
-    index_cands = set(pre.get_candidates(question))
+    cands = text_extraction.get_candidates(question, nlp)
 
-    assert index_cands, (
-        "MarketPreprocessor (en_core_web_sm + MIN_ENTITY_LENGTH=3 filter) "
-        "extracts nothing at all from this question, while "
-        "CandidatePairGenerator (en_core_web_lg, no filter) finds "
-        f"{verifier_cands or '{}'}. Since the LookupTable index is built "
-        "from MarketPreprocessor's output, a pair with no shared "
-        "KEYWORD_GROUPS hit and only short entities like this would never "
-        "be indexed and so could never surface as a candidate."
-    )
+    assert cands, "get_candidates extracted nothing from a question with an obvious entity (EU)"
+
+
+def test_get_candidates_handles_empty_question():
+    assert text_extraction.get_candidates("", nlp) == []
 
 
 # ----------------------------------------------------------------------
-# Bug 8 (lower severity): the two "leftover condition text" implementations
-# disagree. CandidatePairGenerator.get_whats_left (whose output is what
-# actually gets sent to the LLM in the verification prompt) does not
-# filter constants.NOISE_WORDS, while MarketPreprocessor.get_whats_left
-# does. The LLM prompt ends up noisier than intended.
+# Bug 8 (regression guard): "leftover condition text" is now produced by
+# a single implementation and must never contain NOISE_WORDS.
 # ----------------------------------------------------------------------
-def test_get_whats_left_implementations_agree_after_noise_word_filtering():
+def test_get_whats_left_filters_noise_words():
     import util.constants as constants
 
     question = "Will the Fed cut interest rates before September?"
 
-    verifier_rest = [w for w in gen.get_whats_left(question) if w not in constants.NOISE_WORDS]
-    deadline = pre.get_deadline(question)
-    cands = pre.get_candidates(question)
-    index_rest = pre.get_whats_left(question, deadline, cands)
+    deadline = text_extraction.get_deadline(question)
+    cands = text_extraction.get_candidates(question, nlp)
+    rest = text_extraction.get_whats_left(question, deadline, cands)
 
-    assert verifier_rest == index_rest, (
-        "CandidatePairGenerator.get_whats_left (used to build the LLM "
-        "verification prompt's 'leftover condition text') doesn't strip "
-        "constants.NOISE_WORDS the way MarketPreprocessor.get_whats_left "
-        "does, so words like 'will'/'the' leak into what the LLM sees."
+    assert not [w for w in rest if w in constants.NOISE_WORDS]
+
+
+# ----------------------------------------------------------------------
+# Bug 9: several team aliases in constants.py are ordinary English words
+# or common tokens ("ten", "was", "car", "sea", "min", "den", ...).
+# check_professional_matchup matches aliases with a plain word-boundary
+# regex, so a question about ONE team that happens to contain such a word
+# is read as a two-team matchup, and can then be paired with a real game.
+# ----------------------------------------------------------------------
+ALIAS_COLLISION_TESTS = [
+    "Will the Chiefs win more than ten games?",      # "ten" -> Tennessee Titans
+    "Will the Bills win the Super Bowl, and was the trade worth it?",  # "was" -> Washington Commanders
+]
+
+@pytest.mark.parametrize("question", ALIAS_COLLISION_TESTS)
+def test_common_words_are_not_read_as_team_aliases(question):
+    assert text_extraction.check_professional_matchup(question) is None, (
+        "A common English word matched a team abbreviation, turning a "
+        "single-team question into a fake two-team matchup."
     )
+
+
+# ----------------------------------------------------------------------
+# Bug 10: LookupTable.normalize_teams_names is a no-op, so the matchup
+# key depends on the order teams appear in the question. "Chiefs vs
+# Bills" and "Bills vs Chiefs" would land in different index buckets.
+# ----------------------------------------------------------------------
+def test_matchup_index_key_ignores_team_order():
+    table = LookupTable()
+    a = table.normalize_teams_names(("kansas city chiefs", "buffalo bills"))
+    b = table.normalize_teams_names(("buffalo bills", "kansas city chiefs"))
+    assert a == b
+
+
+# ----------------------------------------------------------------------
+# Preprocessor wiring: ProcessedMarket.professional_matchup is set only
+# for true two-team matchups.
+# ----------------------------------------------------------------------
+def test_preprocess_sets_professional_matchup_only_for_two_team_games():
+    game = pre.preprocess(FakeOldMarket("kalshi", "K1", "Kansas City Chiefs vs Buffalo Bills: Winner?"))
+    future = pre.preprocess(FakeOldMarket("kalshi", "K2", "Will the Kansas City Chiefs win the Super Bowl?"))
+    other = pre.preprocess(FakeOldMarket("kalshi", "K3", "Will the Fed cut rates before September?"))
+
+    assert set(game.professional_matchup) == {"kansas city chiefs", "buffalo bills"}
+    assert future.professional_matchup is None
+    assert other.professional_matchup is None

@@ -1,8 +1,9 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import re
-from datetime import date, timedelta
+from datetime import date
 from collections import Counter
 import util.constants as constants
+import util.text_extraction as text_extraction
 import httpx
 import json
 
@@ -43,359 +44,6 @@ class CandidatePairGenerator:
         self.NLP = nlp
         self.reject_reasons = Counter()
 
-    def normalize_text(self, text: str) -> str:
-        """Normalize text for comparison."""
-        text = text.lower()
-        text = re.sub(r'[^\w\s]', ' ', text)
-        return text
-
-    def _get_nearest_qualifier(self, text: str, start: int, end: int) -> str | None:
-        """
-        Find the nearest deadline qualifier ('before', 'after', or 'by')
-        within a window around the matched date span.
-        """
-
-        window_size = 50
-
-        window_start = max(0, start - window_size)
-        window_end = min(len(text), end + window_size)
-
-        window = text[window_start:window_end]
-
-        # Position of the date within the window
-        date_start = start - window_start
-        date_end = end - window_start
-
-        matches = []
-
-        for qualifier in ("before", "after", "by"):
-            search_start = 0
-
-            while True:
-                pos = window.find(qualifier, search_start)
-
-                if pos == -1:
-                    break
-
-                # Don't consider a qualifier that occurs inside the date itself
-                if pos < date_start:
-                    distance = date_start - pos
-                elif pos >= date_end:
-                    distance = pos - date_end
-                else:
-                    search_start = pos + 1
-                    continue
-
-                matches.append((distance, qualifier))
-                search_start = pos + 1
-
-        if not matches:
-            return None
-
-        # Smallest distance = closest qualifier to the date
-        return min(matches, key=lambda x: x[0])[1]
-
-    def get_deadline(self, question: str) -> str:
-
-        text_lower = self.normalize_text(question)
-        tokens = text_lower.split()
-
-        raw_tokens = []
-
-        before_or_after = None
-        month = None
-        day = None
-        year = None
-
-        # ---------------------------------------------------------
-        # Find the first month mentioned in the actual sentence
-        # ---------------------------------------------------------
-        found_month = None
-        first_pos = len(text_lower)
-
-        for month_name in sorted(
-            constants.MONTHS.keys(),
-            key=len,
-            reverse=True
-        ):
-            match = re.search(rf"\b{month_name}\b", text_lower)
-
-            if match and match.start() < first_pos:
-                first_pos = match.start()
-                found_month = month_name
-
-        # ---------------------------------------------------------
-        # Month + optional day + optional year
-        # Example:
-        #   November
-        #   November 15
-        #   November 15, 2026
-        #   November 2026
-        # ---------------------------------------------------------
-        if found_month:
-
-            month = constants.MONTHS[found_month]
-            raw_tokens.append(found_month)
-
-            pattern = (
-                rf'\b{found_month}\.?,?\s*'
-                rf'(\d{{1,2}})?'
-                rf'(?:st|nd|rd|th)?'
-                rf'(?:,?\s*(\d{{4}}))?\b'
-            )
-
-            d = re.search(pattern, text_lower)
-
-            if d:
-
-                # Day
-                if d.group(1):
-                    day = d.group(1).zfill(2)
-                    raw_tokens.append(d.group(1))
-
-                # Year
-                if d.group(2):
-                    year = d.group(2)
-                    raw_tokens.append(d.group(2))
-
-                # -------------------------------------------------
-                # Determine qualifier based on proximity to THIS
-                # specific date match.
-                # -------------------------------------------------
-                before_or_after = self._get_nearest_qualifier(
-                    text_lower,
-                    d.start(),
-                    d.end()
-                )
-
-        # ---------------------------------------------------------
-        # Handle "Monday of November", "Friday of December", etc.
-        # ---------------------------------------------------------
-        if day is None:
-
-            day_regex = "|".join(
-                sorted(
-                    [
-                        d.replace("-", "[- ]")
-                        for d in constants.DAYS.keys()
-                    ],
-                    key=len,
-                    reverse=True
-                )
-            )
-
-            for month_name in sorted(
-                constants.MONTHS.keys(),
-                key=len,
-                reverse=True
-            ):
-
-                pattern = rf'\b({day_regex})\s+of\s+{month_name}\b'
-
-                m = re.search(pattern, text_lower)
-
-                if m:
-
-                    month = constants.MONTHS[month_name]
-                    raw_tokens.append(month_name)
-
-                    day = constants.DAYS[m.group(1)]
-                    raw_tokens.append(m.group(1))
-
-                    # Determine qualifier nearest to this date expression
-                    before_or_after = self._get_nearest_qualifier(
-                        text_lower,
-                        m.start(),
-                        m.end()
-                    )
-
-                    break
-
-        # ---------------------------------------------------------
-        # Handle standalone day names
-        # Example: "by Friday"
-        # ---------------------------------------------------------
-        if day is None:
-
-            for d in sorted(
-                constants.DAYS.keys(),
-                key=len,
-                reverse=True
-            ):
-
-                if d in tokens:
-
-                    day = constants.DAYS[d]
-                    raw_tokens.append(d)
-
-                    # Find the actual occurrence in the text so we can
-                    # determine the nearest qualifier.
-                    match = re.search(
-                        rf'\b{re.escape(d)}\b',
-                        text_lower
-                    )
-
-                    if match:
-                        before_or_after = self._get_nearest_qualifier(
-                            text_lower,
-                            match.start(),
-                            match.end()
-                        )
-
-                    break
-
-        # ---------------------------------------------------------
-        # Special cases
-        # ---------------------------------------------------------
-        if "this month" in text_lower:
-
-            today = date.today()
-
-            wrapped_year = today.year + (
-                1 if today.month == 12 else 0
-            )
-
-            month = str(today.month % 12 + 1).zfill(2)
-            year = str(wrapped_year)
-
-            raw_tokens.append("this month")
-
-        if "this year" in text_lower:
-
-            year = str(date.today().year)
-            raw_tokens.append("this year")
-
-        # ---------------------------------------------------------
-        # Explicit year
-        # ---------------------------------------------------------
-        for token in tokens:
-
-            if token in constants.YEARS:
-
-                year = token
-                raw_tokens.append(token)
-
-                break
-
-        # ---------------------------------------------------------
-        # No date information
-        # ---------------------------------------------------------
-        if year is None and month is None and day is None:
-            return None
-
-        # ---------------------------------------------------------
-        # Month without day -> first day of month
-        # ---------------------------------------------------------
-        if day is None and month is not None:
-            day = "01"
-
-        # ---------------------------------------------------------
-        # Month without year -> current year
-        # ---------------------------------------------------------
-        if month is not None and year is None:
-            year = str(date.today().year)
-
-        # ---------------------------------------------------------
-        # Year only -> December 31
-        # ---------------------------------------------------------
-        if month is None and day is None and year is not None:
-
-            before_or_after = "by"
-            month = "12"
-            day = "31"
-
-        # ---------------------------------------------------------
-        # Normalize one-digit days
-        # ---------------------------------------------------------
-        if day is not None and len(str(day)) == 1:
-            day = "0" + str(day)
-
-        # ---------------------------------------------------------
-        # Day without month/year isn't enough
-        # ---------------------------------------------------------
-        if day is not None and month is None and year is None:
-            return None
-
-        # ---------------------------------------------------------
-        # Day + year but no month -> assume current month
-        # ---------------------------------------------------------
-        if day is not None and month is None and year is not None:
-            month = str(date.today().month).zfill(2)
-
-        return (
-            before_or_after,
-            f"{month}-{day}-{year}",
-            raw_tokens
-        )
- 
-    def get_candidates(self, question):
-        SENTENCE_OPENERS = ["will", "what", "who", "how", "does", ]
-        
-        tokens = question.split()
-        if tokens[0].lower() in SENTENCE_OPENERS:
-            tokens = tokens[1:]
-            
-        stripped = ' '.join(tokens)
-        
-        doc = self.NLP(stripped)
-        
-        ents = []
-        
-        for e in doc.ents:
-            if e.label_ in constants.UNWANTED_ENT_LABELS:
-                continue
-            candidate = e.text.strip()
-            if len(self.normalize_text(candidate).strip()) < constants.MIN_ENTITY_LENGTH:
-                continue
-            ents.append(candidate)
-
-        
-        return ents
-
-    def get_whats_left(self, question):
-        deadline = self.get_deadline(question)
-        candidates = self.get_candidates(question)
-        
-        tokens = self.normalize_text(question).split()
-
-        filtered = []
-
-        entity_words = set()
-        for entity in candidates:
-            entity_words.update(self.normalize_text(entity).split())
-
-        deadline_words = set()
-        if deadline is not None:
-            _, _, raw_tokens = deadline
-            for token in raw_tokens:
-                if isinstance(token, re.Match):
-                    deadline_words.update(self.normalize_text(token.group(0)).split())
-                else:
-                    deadline_words.update(self.normalize_text(str(token)).split())
-                    
-        # print(f"  candidates: {candidates}")
-        # print(f"  entity_words: {entity_words}") 
-
-        for token in tokens:
-            if token in constants.DAYS:
-                continue
-            elif token in {"before", "after", "by"}:
-                continue
-            elif token in constants.YEARS:
-                continue
-            elif token in constants.MONTHS:
-                continue
-            elif token in entity_words:
-                continue
-            elif token in deadline_words:
-                continue
-            elif token in constants.NOISE_WORDS:
-                continue
-
-            filtered.append(token)
-
-        return filtered
-
     def deadlines_match(self, before_or_after1, d1, before_or_after2, d2):
         m1, day1, y1 = map(int, d1.split("-"))
         date1 = date(year=y1, month=m1, day=day1)
@@ -418,7 +66,7 @@ class CandidatePairGenerator:
         return False
     
     def has_even_negation(self, q1):
-        normalized = self.normalize_text(q1)
+        normalized = text_extraction.normalize_text(q1)
         return sum(
             bool(re.search(rf'\b{re.escape(w)}\b', normalized))
             for w in constants.NEGATION_WORDS
@@ -426,8 +74,8 @@ class CandidatePairGenerator:
 
 
     def keyword_pool_overlap(self, pm_q, k_q):
-        pm_normal = self.normalize_text(pm_q)
-        k_normal = self.normalize_text(k_q)
+        pm_normal = text_extraction.normalize_text(pm_q)
+        k_normal = text_extraction.normalize_text(k_q)
 
         for keyword_group in constants.KEYWORD_GROUPS:
             pm_hit = any(re.search(rf'\b{re.escape(kw)}\b', pm_normal) for kw in keyword_group)
@@ -436,70 +84,13 @@ class CandidatePairGenerator:
                 return True
 
         return False
-
-    def check_professional_matchup(self, question):
-        text = self.normalize_text(question)
-
-        leagues = [
-            ("NFL", constants.NFL_TEAMS),
-            ("NBA", constants.NBA_TEAMS),
-            ("MLB", constants.MLB_TEAMS),
-            ("NHL", constants.NHL_TEAMS),
-        ]
-
-        matches = []
-
-        for league_name, league in leagues:
-            for team, aliases in league.items():
-                matched = False
-
-                for alias in aliases:
-                    if not re.search(rf"\b{re.escape(alias)}\b", text):
-                        continue
-
-                    if alias in constants.AMBIGUOUS_ALIASES:
-                        if not any(
-                            other != alias and re.search(rf"\b{re.escape(other)}\b", text)
-                            for other in aliases
-                        ):
-                            continue
-
-                    matched = True
-                    break
-
-                if matched:
-                    matches.append((league_name, team))
-
-        seen = set()
-        deduped = []
-        for league, team in matches:
-            if team not in seen:
-                deduped.append((league, team))
-                seen.add(team)
-
-        if not deduped:
-            return []
-
-        if len(deduped) == 1:
-            return [deduped[0][1]]
-
-        if len(deduped) == 2:
-            if deduped[0][0] != deduped[1][0]:
-                return []
-            return [deduped[0][1], deduped[1][1]]
-
-        leagues_found = {league for league, _ in deduped}
-        if len(leagues_found) != 1:
-            return []
-
-        return list(team for _, team in deduped)
-        
+       
     def create_candidate_pair(self, pm_id, pm_q, k_id, k_q):
-        pm_result = self.get_deadline(pm_q)
-        k_result = self.get_deadline(k_q)
+        pm_deadline_unpacked = text_extraction.get_deadline(pm_q)
+        k_deadline_unpacked = text_extraction.get_deadline(k_q)
 
-        pm_b_or_a, pm_deadline = (pm_result[0], pm_result[1]) if pm_result else (None, None)
-        k_b_or_a, k_deadline = (k_result[0], k_result[1]) if k_result else (None, None)
+        pm_b_or_a, pm_deadline = (pm_deadline_unpacked[0], pm_deadline_unpacked[1]) if pm_deadline_unpacked else (None, None)
+        k_b_or_a, k_deadline = (k_deadline_unpacked[0], k_deadline_unpacked[1]) if k_deadline_unpacked else (None, None)
         
         if pm_deadline is None and k_deadline is None:
             pass
@@ -518,8 +109,8 @@ class CandidatePairGenerator:
             self.reject_reasons["negation_mismatch"] += 1
             return None
 
-        pm_teams = self.check_professional_matchup(pm_q)
-        k_teams = self.check_professional_matchup(k_q)
+        pm_teams = text_extraction.check_professional_matchup(pm_q)
+        k_teams = text_extraction.check_professional_matchup(k_q)
 
         if pm_teams or k_teams:
             if not pm_teams or not k_teams:
@@ -530,36 +121,29 @@ class CandidatePairGenerator:
                 self.reject_reasons["team_mismatch"] += 1
                 return None
 
-        pm_cands = self.get_candidates(pm_q)
-        k_cands = self.get_candidates(k_q)
+        pm_cands = text_extraction.get_candidates(pm_q, self.NLP)
+        k_cands = text_extraction.get_candidates(k_q, self.NLP)
         
         pm_words = {
             w
             for c in pm_cands
-            for w in self.normalize_text(c).split()
+            for w in text_extraction.normalize_text(c).split()
             if w not in constants.NOISE_WORDS
             and len(w) >= 2
         }
         k_words = {
             w for c in k_cands 
-            for w in self.normalize_text(c).split()
+            for w in text_extraction.normalize_text(c).split()
             if w not in constants.NOISE_WORDS
             and len(w) >= 2
         }
         has_overlap = pm_words.intersection(k_words)
         enough_overlap = len(has_overlap) >= 2
-        if enough_overlap and len(has_overlap) >= 2:
-            # print(f"{pm_words} and {k_words}")
-            ws = []
-            for w in pm_words:
-                if w in k_words:
-                    ws.append(w)
-            # print(f"words: {ws}")
         
         keyword_overlap = self.keyword_pool_overlap(pm_q, k_q)
         
-        pm_rest = self.get_whats_left(pm_q)
-        k_rest = self.get_whats_left(k_q)
+        pm_rest = text_extraction.get_whats_left(pm_q, pm_deadline_unpacked, pm_cands)
+        k_rest = text_extraction.get_whats_left(k_q, k_deadline_unpacked, k_cands)
         
         if enough_overlap or keyword_overlap:
             self.reject_reasons["accepted"] += 1
@@ -643,7 +227,7 @@ class LLM_Verifier:
             return None
 
         text = response.json()["response"].strip()
-        # print(text)
+        
         try:
             start = text.index("{")
             end = text.rindex("}") + 1
@@ -959,7 +543,7 @@ class LLM_Verifier:
             timeout=120
         )
         text = response.json()["response"].strip()
-        # print(text)
+
         try:
             start = text.index("{")
             end = text.rindex("}") + 1

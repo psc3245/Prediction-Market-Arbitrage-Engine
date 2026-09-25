@@ -1,19 +1,13 @@
 from models import Market, MarketClient
-from datetime import datetime
 import httpx
 import asyncio
 import time
-import json
 
 PM_URL = f"https://gamma-api.polymarket.com/markets/keyset"
 
 class PMClient(MarketClient):
     def __init__(self):
-        self.http_client = httpx.Client(timeout=10)
         self.async_client = httpx.AsyncClient(timeout=10)
-        
-    async def get_order_book(self):
-        pass
     
     async def list_all_markets(self):
         markets = []
@@ -49,12 +43,6 @@ class PMClient(MarketClient):
 
             next_cursor = data.get("next_cursor")
 
-            # print(
-            #     f"[pm_client] page {page} | raw={raw_count} "
-            #     f"kept={len(markets) - kept_before} cumulative={len(markets)} "
-            #     f"next_cursor={next_cursor!r}"
-            # )
-
             if next_cursor and next_cursor in seen_cursors:
                 print(
                     f"[pm_client] WARNING: cursor {next_cursor!r} seen before "
@@ -70,23 +58,11 @@ class PMClient(MarketClient):
             f"{page} pages in {int(time.time()) - begin}s (429s={count_429})"
         )
 
-        return markets # , count_429, float(time.time()) - begin
-            
-    
-    async def _connect(self):
-        pass
-    
-    async def _disconnect(self):
-        pass
-    
-    async def _request(self):
-        pass
-    
+        return markets
+
     def pm_clob_to_market(self, clob_market):
         id = clob_market.get('id')
         question = clob_market.get('question')
-        yes_ask = float(clob_market.get('bestAsk') or 0)
-        yes_bid = float(clob_market.get('bestBid') or 0)
         volume_24h = clob_market.get('volume24hr')
         if volume_24h is None or float(volume_24h) < 10: 
             return None
@@ -110,8 +86,6 @@ class PMClient(MarketClient):
             market_id=id,
             question=question,
             match_key=match_key,
-            yes_ask=yes_ask,
-            yes_bid=yes_bid,
             volume_24h=volume_24h,
             liquidity=liquidity,
             url="",

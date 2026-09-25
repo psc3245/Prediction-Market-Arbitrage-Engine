@@ -12,7 +12,6 @@ VOLUME_THRESHOLD = 1
 
 class KalshiClient(MarketClient):
     def __init__(self):
-        self.http_client = httpx.Client(timeout=10)
         self.async_client = httpx.AsyncClient(timeout=10)
     
     async def list_all_markets(self):
@@ -52,12 +51,6 @@ class KalshiClient(MarketClient):
 
             cursor = data.get('cursor')
 
-            # print(
-            #     f"[kalshi_client] page {page} | raw={raw_count} "
-            #     f"kept={len(markets) - kept_before} cumulative={len(markets)} "
-            #     f"next_cursor={cursor!r}"
-            # )
-
             if cursor and cursor in seen_cursors:
                 print(
                     f"[kalshi_client] WARNING: cursor {cursor!r} seen before "
@@ -73,16 +66,7 @@ class KalshiClient(MarketClient):
             f"{page} pages in {int(time.time()) - begin}s (429s={count_429})"
         )
 
-        return markets # , count_429, float(time.time()) - begin
-    
-    async def market_by_id(self, market_id: str):
-        pass
-    
-    async def _connect(self):
-        pass
-    
-    async def _disconnect(self):
-        pass
+        return markets
     
     def kalshi_to_market(self, d):
         if d.get('mve_collection_ticker'): return None
@@ -107,8 +91,6 @@ class KalshiClient(MarketClient):
             market_id=d['ticker'],
             question=" - ".join(unique_parts).strip(),
             match_key=match_key,
-            yes_ask=float(d.get('yes_ask_dollars', 0)),
-            yes_bid=float(d.get('yes_bid_dollars', 0)),
             volume_24h=float(d.get('volume_24h_fp', 0)),
             liquidity=float(d.get('liquidity_dollars', 0)),
             close_time=datetime.fromisoformat(d['close_time'].replace('Z', '+00:00')),

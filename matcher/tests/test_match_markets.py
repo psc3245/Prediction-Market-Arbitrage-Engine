@@ -9,6 +9,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT_DIR))
 
 from util.match_markets import CandidatePairGenerator, LLM_Verifier
+import util.text_extraction as text_extraction
 
 nlp = spacy.load("en_core_web_lg")
 
@@ -83,7 +84,7 @@ DATE_TESTS = [
 
 @pytest.mark.parametrize("question, expected", DATE_TESTS)
 def test_get_deadline(question, expected):
-    result = gen.get_deadline(question)
+    result = text_extraction.get_deadline(question)
 
     if expected is None:
         assert result is None
@@ -154,8 +155,8 @@ DEADLINE_PAIRS = [
 
 @pytest.mark.parametrize("question1, question2, expected", DEADLINE_PAIRS)
 def test_deadlines_match(question1, question2, expected):
-    d1 = gen.get_deadline(question1)
-    d2 = gen.get_deadline(question2)
+    d1 = text_extraction.get_deadline(question1)
+    d2 = text_extraction.get_deadline(question2)
 
     if expected is None:
         assert d1 is None or d2 is None
@@ -300,32 +301,82 @@ def test_keyword_pool_overlap(q1, q2, expected):
 # Professional sports matchup tests
 # ----------------------------
 MATCHUP_TESTS = [
+    # --- two same-league teams: a real matchup ---
     (
         "Will the Kansas City Chiefs beat the Buffalo Bills?",
         {"kansas city chiefs", "buffalo bills"},
     ),
     (
-        "Will the Kansas City Chiefs win the Super Bowl?",
-        {"kansas city chiefs"},
+        "Buffalo Bills vs Kansas City Chiefs: Winner?",  # order must not matter
+        {"kansas city chiefs", "buffalo bills"},
+    ),
+    (
+        "Will the Chiefs beat the Bills?",  # short aliases
+        {"kansas city chiefs", "buffalo bills"},
+    ),
+    (
+        "KC vs BUF",  # abbreviations, upper case
+        {"kansas city chiefs", "buffalo bills"},
+    ),
+    (
+        "Will the Los Angeles Lakers beat the Boston Celtics?",  # NBA
+        {"los angeles lakers", "boston celtics"},
+    ),
+    (
+        "Will the Yankees beat the Dodgers?",  # MLB
+        {"new york yankees", "los angeles dodgers"},
+    ),
+    (
+        "Will the Oilers beat the Bruins?",  # NHL
+        {"edmonton oilers", "boston bruins"},
+    ),
+    (
+        "Will the Rams beat the Chargers?",  # same city, same league
+        {"los angeles rams", "los angeles chargers"},
+    ),
+    (
+        "Will the New York Giants beat the New York Jets?",  # ambiguous aliases, disambiguated by full names
+        {"new york giants", "new york jets"},
+    ),
+
+    # --- not a matchup: expect None ---
+    (
+        "Will the Kansas City Chiefs win the Super Bowl?",  # single team
+        None,
+    ),
+    (
+        "Will the New York Giants make the playoffs?",  # single team
+        None,
+    ),
+    (
+        "Will the Giants beat the Jets?",  # both ambiguous, nothing disambiguates
+        None,
+    ),
+    (
+        "Will the Panthers beat the Bills?",  # ambiguous alias dropped, leaves one team
+        None,
+    ),
+    (
+        "Will the Lakers beat the Chiefs?",  # teams from different leagues
+        None,
+    ),
+    (
+        "Will the Chiefs, Bills and Ravens all make the playoffs?",  # three teams
+        None,
     ),
     (
         "Will inflation drop below 3 percent?",
-        set(),
-    ),
-    (
-        "Will the Giants make the playoffs?",  # ambiguous alias, no disambiguation
-        set(),
-    ),
-    (
-        "Will the New York Giants make the playoffs?",
-        {"new york giants"},
+        None,
     ),
 ]
 
 @pytest.mark.parametrize("question, expected", MATCHUP_TESTS)
 def test_check_professional_matchup(question, expected):
-    result = gen.check_professional_matchup(question)
-    assert set(result) == expected
+    result = text_extraction.check_professional_matchup(question)
+    if expected is None:
+        assert result is None
+    else:
+        assert set(result) == expected
     
 # ----------------------------
 # LLM verification tests
@@ -372,6 +423,7 @@ LLM_VERIFICATION_TESTS = [
 # ----------------------------
 # Unmatched LLM verification tests
 # ----------------------------
+@pytest.mark.llm
 @pytest.mark.parametrize("q1, q2, expected", LLM_VERIFICATION_TESTS)
 def test_llm_verification(q1, q2, expected):
     res = gen.create_candidate_pair(pm_id="", k_id="", pm_q=q1, k_q=q2)
@@ -439,6 +491,7 @@ UNMATCHED_VERIFICATION_TESTS = [
     ),
 ]
 
+@pytest.mark.llm
 @pytest.mark.parametrize("q1, q2, expected", UNMATCHED_VERIFICATION_TESTS)
 def test_unmatched_llm_verification(q1, q2, expected):
     result = llm.compare_unmatched_pair(q1, q2)
