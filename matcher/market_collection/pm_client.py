@@ -63,12 +63,6 @@ class PMClient(MarketClient):
     def pm_clob_to_market(self, clob_market):
         id = clob_market.get('id')
         question = clob_market.get('question')
-        volume_24h = clob_market.get('volume24hr')
-        if volume_24h is None or float(volume_24h) < 10: 
-            return None
-        liquidity = float(clob_market.get('liquidity') or 0)
-        if liquidity <= 500:
-            return None
         url = None
         close_time = clob_market.get('endDate')
         
@@ -86,8 +80,6 @@ class PMClient(MarketClient):
             market_id=id,
             question=question,
             match_key=match_key,
-            volume_24h=volume_24h,
-            liquidity=liquidity,
             url="",
             close_time=close_time
         )

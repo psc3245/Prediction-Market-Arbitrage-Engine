@@ -1,6 +1,7 @@
 import re
 from datetime import date
 import util.constants as constants
+from collections import defaultdict
 
 def normalize_text(text: str) -> str:
     """Normalize text for comparison."""
@@ -353,6 +354,19 @@ def get_whats_left(question, deadline, candidates):
     return filtered
 
 def check_professional_matchup(question):
+    matches = collect_all_teams(question)
+    leagues = defaultdict(list)
+    for match in matches:
+        leagues[match[0]].append(match[1])
+        if len(leagues[match[0]]) > 2:
+            # Too Messy
+            return None
+    pairs = [teams for league, teams in leagues.items() if len(teams) == 2]
+    if len(pairs) == 1:
+        return tuple(sorted(pairs[0]))
+    return None
+    
+def collect_all_teams(question):
     text = normalize_text(question)
 
     leagues = [
@@ -364,47 +378,33 @@ def check_professional_matchup(question):
 
     matches = []
 
+    is_all_caps = question == question.upper()
+
     for league_name, league in leagues:
         for team, aliases in league.items():
             matched = False
 
             for alias in aliases:
-                if not re.search(rf"\b{re.escape(alias)}\b", text):
-                    continue
 
-                if alias in constants.AMBIGUOUS_ALIASES:
-                    if not any(
-                        other != alias and re.search(rf"\b{re.escape(other)}\b", text)
-                        for other in aliases
-                    ):
+                # Abbreviation (KC, BUF, LAL, etc.)
+                if alias.isupper():
+                    if is_all_caps:
                         continue
 
-                matched = True
-                break
+                    if re.search(rf"\b{re.escape(alias)}\b", question):
+                        matched = True
+                        break
+
+                # Team name / nickname (Chiefs, Bills, etc.)
+                else:
+                    if re.search(rf"\b{re.escape(alias)}\b", text):
+                        matched = True
+                        break
 
             if matched:
                 matches.append((league_name, team))
 
-    seen = set()
-    deduped = []
-    for league, team in matches:
-        if team not in seen:
-            deduped.append((league, team))
-            seen.add(team)
-
-    if not deduped:
-        return None
-
-    if len(deduped) == 1:
-        return None
-
-    if len(deduped) == 2:
-        if deduped[0][0] != deduped[1][0]:
-            return None
-        return (deduped[0][1], deduped[1][1])
-
-    leagues_found = {league for league, _ in deduped}
-    if len(leagues_found) != 1:
-        return None
-
-    return None
+    return matches
+    
+def normalize_teams_names(teams: tuple[str, str]) -> tuple[str, str]:
+    return tuple(sorted([t.lower() for t in teams]))

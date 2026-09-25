@@ -258,15 +258,28 @@ def test_common_words_are_not_read_as_team_aliases(question):
     )
 
 
+def test_all_caps_title_does_not_enable_abbreviation_matching():
+    # A fully upper-cased title makes every word look like an abbreviation.
+    q = "WILL THE CHIEFS WIN MORE THAN TEN GAMES?"
+    assert text_extraction.check_professional_matchup(q) is None
+
+
+def test_lowercase_abbreviations_are_not_teams():
+    assert text_extraction.check_professional_matchup("kc vs buf") is None
+    assert set(text_extraction.check_professional_matchup("KC vs BUF")) == {
+        "kansas city chiefs",
+        "buffalo bills",
+    }
+
+
 # ----------------------------------------------------------------------
-# Bug 10: LookupTable.normalize_teams_names is a no-op, so the matchup
+# Bug 10: normalize_teams_names was a no-op, so the matchup
 # key depends on the order teams appear in the question. "Chiefs vs
 # Bills" and "Bills vs Chiefs" would land in different index buckets.
 # ----------------------------------------------------------------------
 def test_matchup_index_key_ignores_team_order():
-    table = LookupTable()
-    a = table.normalize_teams_names(("kansas city chiefs", "buffalo bills"))
-    b = table.normalize_teams_names(("buffalo bills", "kansas city chiefs"))
+    a = text_extraction.normalize_teams_names(("kansas city chiefs", "buffalo bills"))
+    b = text_extraction.normalize_teams_names(("buffalo bills", "kansas city chiefs"))
     assert a == b
 
 

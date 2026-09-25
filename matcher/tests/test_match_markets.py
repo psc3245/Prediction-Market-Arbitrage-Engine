@@ -339,21 +339,35 @@ MATCHUP_TESTS = [
         {"new york giants", "new york jets"},
     ),
 
+    # --- league resolution: only one league contains both teams ---
+    (
+        "Will the Giants beat the Jets?",  # MLB has no Jets, NHL has no Giants -> NFL
+        {"new york giants", "new york jets"},
+    ),
+    (
+        "Will the Panthers beat the Bills?",  # Bills only exist in the NFL -> NFL Panthers
+        {"carolina panthers", "buffalo bills"},
+    ),
+    (
+        "BOS vs NYY",  # only MLB has both abbreviations
+        {"boston red sox", "new york yankees"},
+    ),
+    (
+        "Will the Celtics beat ATL?",  # unambiguous nickname anchors the league (NBA)
+        {"boston celtics", "atlanta hawks"},
+    ),
+
     # --- not a matchup: expect None ---
+    (
+        "PHI vs DAL",  # NFL, NBA and NHL all have both: ambiguous from text alone
+        None,
+    ),
     (
         "Will the Kansas City Chiefs win the Super Bowl?",  # single team
         None,
     ),
     (
         "Will the New York Giants make the playoffs?",  # single team
-        None,
-    ),
-    (
-        "Will the Giants beat the Jets?",  # both ambiguous, nothing disambiguates
-        None,
-    ),
-    (
-        "Will the Panthers beat the Bills?",  # ambiguous alias dropped, leaves one team
         None,
     ),
     (

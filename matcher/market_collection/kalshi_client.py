@@ -91,8 +91,6 @@ class KalshiClient(MarketClient):
             market_id=d['ticker'],
             question=" - ".join(unique_parts).strip(),
             match_key=match_key,
-            volume_24h=float(d.get('volume_24h_fp', 0)),
-            liquidity=float(d.get('liquidity_dollars', 0)),
             close_time=datetime.fromisoformat(d['close_time'].replace('Z', '+00:00')),
             url=f"https://kalshi.com/markets/{d['ticker']}"
         )

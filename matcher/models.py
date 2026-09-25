@@ -1,8 +1,8 @@
-from abc import abstractmethod
+from abc import abstractmethod, ABC
 from dataclasses import dataclass
 from datetime import datetime
 
-class MarketClient:
+class MarketClient(ABC):
     @abstractmethod
     async def list_all_markets(self):
         pass
@@ -14,7 +14,5 @@ class Market:
     market_id: str
     question: str
     match_key: str
-    volume_24h: float
-    liquidity: float
     close_time: datetime
     url: str

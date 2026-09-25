@@ -115,8 +115,8 @@ class LookupTable:
         self.kalshi_by_keyword_group = defaultdict(list)
         self.pm_by_keyword_group = defaultdict(list)
         
-        self.kalshi_pro_matchup = defaultdict(list)
-        self.pm_pro_matchup = defaultdict(list)
+        self.kalshi_by_pro_matchup = defaultdict(list)
+        self.pm_by_pro_matchup = defaultdict(list)
         
 
     # Single entry point.
@@ -134,7 +134,7 @@ class LookupTable:
             self.kalshi_by_keyword_group[group_id].append(market)
             
         if market.professional_matchup:
-            self.kalshi_pro_matchup[self.normalize_teams_names(market.professional_matchup)].append(market)
+            self.kalshi_by_pro_matchup[text_extraction.normalize_teams_names(market.professional_matchup)].append(market)
 
     def pm_add(self, market: ProcessedMarket):
         for cand in market.cands:
@@ -144,7 +144,7 @@ class LookupTable:
             self.pm_by_keyword_group[group_id].append(market)
             
         if market.professional_matchup:
-            self.pm_pro_matchup[self.normalize_teams_names(market.professional_matchup)].append(market)
+            self.pm_by_pro_matchup[text_extraction.normalize_teams_names(market.professional_matchup)].append(market)
             
     def normalize_entity(self, entity: str) -> str:
         entity = entity.lower()
@@ -206,6 +206,8 @@ class LookupTable:
         for group_id in market.keyword_group_ids:
             candidates.update(group_index[group_id])
 
+        candidates.update(self.lookup_by_pro_matchup(market))
+
         return candidates
 
     # Return candidate markets sorted by matching strength.
@@ -216,41 +218,73 @@ class LookupTable:
     def sorted_lookup_by_market(
         self,
         market: ProcessedMarket
-    ) -> list[tuple[int, int, ProcessedMarket]]:
+    ) -> list[tuple[int, int, int, ProcessedMarket]]:
 
         candidates = self.lookup_by_market(market)
 
         ret = []
 
-        market_entities = {self.normalize_entity(c) for c in market.cands}
+        market_entities = {
+            self.normalize_entity(c)
+            for c in market.cands
+        }
+
+        market_pro_matchup = (
+            text_extraction.normalize_teams_names(market.professional_matchup)
+            if market.professional_matchup
+            else None
+        )
 
         for candidate in candidates:
-            candidate_entities = {self.normalize_entity(c) for c in candidate.cands}
-            entity_overlap = len(candidate_entities & market_entities)
+            candidate_entities = {
+                self.normalize_entity(c)
+                for c in candidate.cands
+            }
+
+            entity_overlap = len(
+                candidate_entities & market_entities
+            )
 
             keyword_group_overlap = len(
                 candidate.keyword_group_ids
                 & market.keyword_group_ids
             )
 
+            professional_matchup = int(
+                market_pro_matchup is not None
+                and candidate.professional_matchup is not None
+                and text_extraction.normalize_teams_names(
+                    candidate.professional_matchup
+                ) == market_pro_matchup
+            )
+
             ret.append((
+                professional_matchup,
                 entity_overlap,
                 keyword_group_overlap,
                 candidate
             ))
 
         ret.sort(
-            key=lambda x: (x[0], x[1]),
+            key=lambda x: (x[0], x[1], x[2]),
             reverse=True
         )
 
         return ret
     
-    def lookup_by_pro_matchup(self, market: ProcessedMarket):
+    def lookup_by_pro_matchup(
+        self,
+        market: ProcessedMarket
+    ) -> list[ProcessedMarket]:
+
         if market.professional_matchup is None:
             return []
-        pass
-    
-    def normalize_teams_names(self, teams: tuple[str, str]) -> tuple[str, str]:
-        # do something here
-        return teams
+
+        matchup = text_extraction.normalize_teams_names(
+            market.professional_matchup
+        )
+
+        if market.market.market_type == MarketType.KALSHI:
+            return self.pm_by_pro_matchup[matchup]
+
+        return self.kalshi_by_pro_matchup[matchup]
