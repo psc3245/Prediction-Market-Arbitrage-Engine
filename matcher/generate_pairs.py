@@ -67,19 +67,26 @@ async def match(target=1500):
         total_potential += len(potential_matches)
         pairs = []
         for p in potential_matches:
-            if p[2].market.market_id in pm_matched_ids:
+            if p[3].market.market_id in pm_matched_ids:
                 continue
-            pair = pair_generator.create_candidate_pair(pm_id=p[2].market.market_id, pm_q=p[2].market.match_key,
+            pair = pair_generator.create_candidate_pair(pm_id=p[3].market.market_id, pm_q=p[3].market.match_key,
                                                         k_id=k.market.market_id, k_q=k.market.match_key)
             if pair:
                 pairs.append(pair)
         total_candidates += len(pairs)
-        for p in pairs:
-            conf = llm_verifier.llm_check_pair(p)
+        for pair in pairs:
+            if pair.kalshi_id in kalshi_matched_ids:
+                continue
+            if pair.polymarket_id in pm_matched_ids:
+                continue
+
+            conf = llm_verifier.llm_check_pair(pair)
+
             if conf:
-                confirmed_kalshi_matches.append(p)
-                kalshi_matched_ids.add(p.kalshi_id)
-                pm_matched_ids.add(p.polymarket_id)
+                confirmed_kalshi_matches.append(pair)
+                kalshi_matched_ids.add(pair.kalshi_id)
+                pm_matched_ids.add(pair.polymarket_id)
+                break
         if its % 200 == 0 or len(potential_matches) > 0:
             print(
                 f"[match] kalshi it={its} id={k.market.market_id} "
@@ -120,19 +127,26 @@ async def match(target=1500):
         total_potential += len(potential_matches)
         pairs = []
         for potential in potential_matches:
-            if potential[2].market.market_id in kalshi_matched_ids:
+            if potential[3].market.market_id in kalshi_matched_ids:
                 continue
             pair = pair_generator.create_candidate_pair( k_id=p.market.market_id, k_q=p.market.match_key,
-                                                        pm_id=potential[2].market.market_id, pm_q=potential[2].market.match_key)
+                                                        pm_id=potential[3].market.market_id, pm_q=potential[3].market.match_key)
             if pair:
                 pairs.append(pair)
         total_candidates += len(pairs)
         for pair in pairs:
+            if pair.kalshi_id in kalshi_matched_ids:
+                continue
+            if pair.polymarket_id in pm_matched_ids:
+                continue
+
             conf = llm_verifier.llm_check_pair(pair)
+
             if conf:
                 confirmed_pm_matches.append(pair)
                 kalshi_matched_ids.add(pair.kalshi_id)
                 pm_matched_ids.add(pair.polymarket_id)
+                break
         if its % 200 == 0 or len(potential_matches) > 0:
             print(
                 f"[match] pm it={its} id={p.market.market_id} "

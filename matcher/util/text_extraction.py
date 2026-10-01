@@ -7,7 +7,8 @@ def normalize_text(text: str) -> str:
     """Normalize text for comparison."""
     text = text.lower()
     text = re.sub(r'[^\w\s]', ' ', text)
-    return text
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
 
 def _get_nearest_qualifier(text: str, start: int, end: int) -> str | None:
     """
@@ -408,3 +409,42 @@ def collect_all_teams(question):
     
 def normalize_teams_names(teams: tuple[str, str]) -> tuple[str, str]:
     return tuple(sorted([t.lower() for t in teams]))
+
+def extract_numeric_thresholds(question: str) -> list[str]:
+    normalized = normalize_text(question)
+
+    thresholds = []
+
+    # Money / abbreviated large numbers: $100k, $150k
+    thresholds.extend(
+        re.findall(
+            r"\$?\d+(?:\.\d+)?[kmb]\+?",
+            normalized
+        )
+    )
+
+    # Explicit count thresholds: 9+, 5+
+    thresholds.extend(
+        re.findall(
+            r"\b\d+(?:\.\d+)?\+",
+            normalized
+        )
+    )
+
+    # Basis points: 25 bps, 50 bps
+    thresholds.extend(
+        re.findall(
+            r"\b\d+(?:\.\d+)?\s*bps\b",
+            normalized
+        )
+    )
+
+    # Numeric spreads
+    thresholds.extend(
+        re.findall(
+            r"\bspread\s+(?:of\s+)?(\d+(?:\.\d+)?)",
+            normalized
+        )
+    )
+
+    return thresholds

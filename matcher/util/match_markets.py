@@ -84,6 +84,16 @@ class CandidatePairGenerator:
                 return True
 
         return False
+    
+    
+    def different_numeric_thresholds(self, q1: str, q2: str) -> bool:
+        t1 = text_extraction.extract_numeric_thresholds(q1)
+        t2 = text_extraction.extract_numeric_thresholds(q2)
+
+        if not t1 or not t2:
+            return False
+
+        return t1 != t2
        
     def create_candidate_pair(self, pm_id, pm_q, k_id, k_q):
         pm_deadline_unpacked = text_extraction.get_deadline(pm_q)
@@ -108,6 +118,11 @@ class CandidatePairGenerator:
         if pm_neg != k_neg:
             self.reject_reasons["negation_mismatch"] += 1
             return None
+        
+        if self.different_numeric_thresholds(
+            k_q, pm_q
+        ):
+            return None
 
         pm_teams = text_extraction.check_professional_matchup(pm_q)
         k_teams = text_extraction.check_professional_matchup(k_q)
@@ -120,6 +135,8 @@ class CandidatePairGenerator:
             if set(pm_teams) != set(k_teams):
                 self.reject_reasons["team_mismatch"] += 1
                 return None
+            
+        professional_matchup = pm_teams and pm_teams == k_teams
 
         pm_cands = text_extraction.get_candidates(pm_q, self.NLP)
         k_cands = text_extraction.get_candidates(k_q, self.NLP)
@@ -145,7 +162,7 @@ class CandidatePairGenerator:
         pm_rest = text_extraction.get_whats_left(pm_q, pm_deadline_unpacked, pm_cands)
         k_rest = text_extraction.get_whats_left(k_q, k_deadline_unpacked, k_cands)
         
-        if enough_overlap or keyword_overlap:
+        if enough_overlap or keyword_overlap or professional_matchup:
             self.reject_reasons["accepted"] += 1
             return CandidatePair(polymarket_id=pm_id, polymarket_question=pm_q, pm_deadline=(pm_b_or_a, pm_deadline), pm_cands=pm_cands, pm_rest=pm_rest,
                                 kalshi_id=k_id, kalshi_question=k_q, k_deadline=(k_b_or_a, k_deadline), k_cands=k_cands, k_rest=k_rest)
