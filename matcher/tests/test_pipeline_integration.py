@@ -40,7 +40,7 @@ def make_market(platform, market_id, question):
         "url": "",
     }
     for f in dataclasses.fields(Market):
-        if f.name in values:
+        if f.name in values or f.default is not dataclasses.MISSING:
             continue
         values[f.name] = datetime(2026, 12, 31) if f.type in (datetime, "datetime") else 0
     return Market(**values)
@@ -200,7 +200,8 @@ def _run_match(monkeypatch, kalshi_markets, pm_markets):
     monkeypatch.setattr(generate_pairs, "KalshiClient", lambda: _FakeClient(kalshi_markets))
     monkeypatch.setattr(generate_pairs, "PMClient", lambda: _FakeClient(pm_markets))
     monkeypatch.setattr(generate_pairs, "LLM_Verifier", _ApproveAll)
-    return asyncio.run(generate_pairs.match())
+    result = asyncio.run(generate_pairs.match())
+    return result.kalshi_matches, result.pm_matches
 
 
 def test_match_confirms_same_matchup_across_platforms(monkeypatch):
@@ -281,6 +282,97 @@ NUMBER_MATCH_ACCEPTED = [
 def test_equivalent_numeric_phrasing_is_not_rejected(q1, q2):
     # Guards against a numeric filter that compares raw strings.
     assert new_generator().create_candidate_pair("PM1", q1, "K1", q2) is not None
+
+
+# Same number, opposite direction. The most dangerous numeric case: these
+# are exact opposites, not "different thresholds" - a filter that only
+# compares the extracted VALUE (ignoring above/below, over/under) would
+# wrongly treat these as consistent.
+ABOVE_BELOW_SAME_NUMBER_REJECTED = [
+    (
+        "Will Bitcoin be above $150k by December 31, 2026?",
+        "Will Bitcoin be below $150k by December 31, 2026?",
+    ),
+    (
+        "Will the unemployment rate be above 4% in December 2026?",
+        "Will the unemployment rate be below 4% in December 2026?",
+    ),
+]
+
+
+@pytest.mark.parametrize("q1, q2", ABOVE_BELOW_SAME_NUMBER_REJECTED)
+def test_same_number_opposite_direction_is_rejected(q1, q2):
+    assert new_generator().create_candidate_pair("PM1", q1, "K1", q2) is None
+
+
+# "N+" / "at least N" / "N or more" all describe the identical condition
+# (>= N). These must be accepted as equivalent, not merely "not rejected
+# because the filter is blind to this phrasing" - test_equivalent_numeric_
+# phrasing_is_not_rejected above already covers the "9+" vs "9 or more"
+# case; this adds "at least N" as a third equivalent phrasing of the same
+# pair.
+EQUIVALENT_THRESHOLD_PHRASING_ACCEPTED = [
+    (
+        "Will Erling Haaland score 9+ goals at the 2026 World Cup?",
+        "Will Erling Haaland score at least 9 goals at the 2026 World Cup?",
+    ),
+]
+
+
+@pytest.mark.parametrize("q1, q2", EQUIVALENT_THRESHOLD_PHRASING_ACCEPTED)
+def test_equivalent_at_least_phrasing_is_not_rejected(q1, q2):
+    assert new_generator().create_candidate_pair("PM1", q1, "K1", q2) is not None
+
+
+# "9+" means >= 9 (9 counts). "More than 9" means > 9 (9 does NOT count).
+# Same number, different condition - these must NOT be treated as equal
+# just because the extracted number matches.
+OFF_BY_ONE_THRESHOLD_REJECTED = [
+    (
+        "Will Erling Haaland score 9+ goals at the 2026 World Cup?",
+        "Will Erling Haaland score more than 9 goals at the 2026 World Cup?",
+    ),
+]
+
+
+@pytest.mark.parametrize("q1, q2", OFF_BY_ONE_THRESHOLD_REJECTED)
+def test_at_least_vs_more_than_same_number_is_rejected(q1, q2):
+    assert new_generator().create_candidate_pair("PM1", q1, "K1", q2) is None
+
+
+# $150k / $150,000 / 150000 are the same value in different formatting and
+# must be recognized as equal, not just "not obviously different".
+EQUIVALENT_NUMBER_FORMATTING_ACCEPTED = [
+    (
+        "Will Bitcoin hit $150k before October?",
+        "Will Bitcoin hit 150000 before October?",
+    ),
+]
+
+
+@pytest.mark.parametrize("q1, q2", EQUIVALENT_NUMBER_FORMATTING_ACCEPTED)
+def test_equivalent_number_formatting_is_not_rejected(q1, q2):
+    assert new_generator().create_candidate_pair("PM1", q1, "K1", q2) is not None
+
+
+def test_numeric_threshold_on_one_side_only_is_rejected():
+    gen = new_generator()
+    result = gen.create_candidate_pair(
+        "PM1", "Will Bitcoin hit $150k before October?",
+        "K1", "Will Bitcoin reach a new all-time high before October?",
+    )
+    assert result is None
+    assert gen.reject_reasons["numeric_one_side_only"] == 1
+
+
+def test_numeric_value_mismatch_is_counted_separately():
+    gen = new_generator()
+    result = gen.create_candidate_pair(
+        "PM1", "Will Bitcoin hit $100k before October?",
+        "K1", "Will Bitcoin hit $150k before October?",
+    )
+    assert result is None
+    assert gen.reject_reasons["numeric_threshold_mismatch"] == 1
 
 
 # ----------------------------------------------------------------------

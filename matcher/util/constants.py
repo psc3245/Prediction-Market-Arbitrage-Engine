@@ -321,21 +321,21 @@ KEYWORD_GROUPS = [
     # --- Crypto / financial assets ---
     {"bitcoin", "btc"},
     {"ethereum", "eth"},
-    {"solana", "sol"},
+    {"solana"},
     {"xrp", "ripple"},
     {"dogecoin", "doge"},
-    {"cardano", "ada"},
+    {"cardano"},
     {"binance coin", "bnb"},
     {"litecoin", "ltc"},
-    {"polkadot", "dot"},
-    {"chainlink", "link"},
+    {"polkadot"},
+    {"chainlink"},
     {"stablecoin", "stablecoins"},
     {"crypto etf", "spot etf", "bitcoin etf", "ethereum etf"},
     {"halving", "bitcoin halving"},
     {"memecoin", "meme coin"},
     {"nasdaq", "nasdaq composite"},
     {"s&p 500", "s&p500", "sp500"},
-    {"dow jones", "dow", "djia"},
+    {"dow jones", "djia"},
     {"russell 2000"},
     {"vix"},
     {"ftse 100"},
@@ -350,14 +350,14 @@ KEYWORD_GROUPS = [
     {"microsoft", "msft"},
     {"amazon", "amzn"},
     {"alphabet", "google", "googl", "goog"},
-    {"meta", "meta platforms"},
+    {"meta platforms"},
     {"openai"},
     {"berkshire hathaway", "brk.a", "brk.b"},
     {"netflix", "nflx"},
     {"broadcom", "avgo"},
     {"amd"},
     {"intel", "intc"},
-    {"coinbase", "coin"},
+    {"coinbase"},
     {"palantir", "pltr"},
 
     # --- International conflict / diplomacy ---
@@ -365,7 +365,7 @@ KEYWORD_GROUPS = [
     {"nuclear deal", "nuclear agreement", "nuclear talks"},
     {"sanctions", "economic sanctions"},
     {"nato", "north atlantic treaty organization"},
-    {"united nations", "un", "un security council"},
+    {"united nations", "un security council"},
     {"tariff", "tariffs", "trade tariff", "trade war"},
     {"peace talks", "peace negotiations"},
     {"military aid", "foreign aid"},
@@ -472,9 +472,57 @@ KEYWORD_GROUPS = [
     {"rocket launch", "rocket launches"},
     {"moon landing", "lunar landing"},
     {"mars mission"},
-    {"iss", "international space station"},
+    {"international space station"},
     {"artemis", "artemis program"},
     {"nasa"},
     {"blue origin"},
     {"satellite launch"},
 ]
+
+# Keyword groups that are too generic to pair markets on their own (one market
+# per country/player/office all share them). A group is weak when it contains
+# any marker below. Weak groups do not create blocking candidates and only
+# count as overlap when the two markets also share at least one entity word.
+WEAK_KEYWORD_MARKERS = {
+    # awards: always about a specific person, so a shared name is required
+    "golden ball", "heisman", "nobel peace prize", "oscar", "grammy",
+    "mvp award", "cy young", "rookie of the year",
+    "defensive player of the year", "coach of the year", "pulitzer",
+    # elections / generic government
+    "election", "primary election", "midterm election", "special election",
+    "recall election", "impeachment", "government shutdown", "supreme court",
+    "executive order", "confirmation hearing", "cabinet nomination",
+    "filibuster", "government funding",
+    # generic sports stats
+    "touchdown", "home run", "passing yards", "points per game",
+    "goals scored", "assists", "rebounds", "strikeouts", "wins",
+    "regular season", "playoffs", "championship", "no hitter",
+    "perfect game", "triple double", "hat trick",
+    # recurring events: the outcome depends on who, so an entity must match
+    "world cup", "super bowl", "olympics", "champions league",
+    "europa league", "nba finals", "stanley cup", "world series",
+    "ncaa tournament", "us open", "wimbledon", "french open",
+    "australian open", "nfl draft", "nba draft", "mlb draft", "ryder cup",
+    "presidents cup", "kentucky derby", "indy 500", "daytona 500",
+    "tour de france", "copa america", "euro 2028", "gold cup", "pro bowl",
+    "mls cup",
+    # weather
+    "hurricane", "tornado", "earthquake", "wildfire", "landfall",
+    "category 5", "blizzard", "heat wave", "drought", "flooding",
+    # generic geopolitics
+    "ceasefire", "sanctions", "tariff", "invasion", "airstrike", "coup",
+    "regime change", "assassination", "annexation", "troop withdrawal",
+    "military aid", "hostage deal", "peace talks", "nato",
+    # generic corporate events
+    "ipo", "stock split", "earnings report", "merger", "bankruptcy",
+    "dividend", "buyback", "spinoff", "delisting", "short squeeze",
+    "antitrust",
+    # generic entertainment
+    "box office", "opening weekend", "streaming", "billboard chart",
+    "number one album", "rotten tomatoes", "emmy", "tony award", "bafta",
+    "golden globe", "sag award",
+}
+
+WEAK_KEYWORD_GROUP_IDS = frozenset(
+    i for i, group in enumerate(KEYWORD_GROUPS) if group & WEAK_KEYWORD_MARKERS
+)

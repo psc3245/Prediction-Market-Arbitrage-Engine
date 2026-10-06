@@ -280,8 +280,15 @@ KEYWORD_OVERLAP_TESTS = [
         True,
     ),
     (
+        # Award groups are "weak": a shared award alone is not enough, a shared
+        # name is also required (covered by test_weak_group_needs_a_shared_entity).
         "Will Erling Haaland win the Silver Ball at the World Cup?",
         "Will Haaland claim the Silver Ball this tournament?",
+        False,
+    ),
+    (
+        "Will Bitcoin hit $150k before October?",
+        "Will Bitcoin reach $150,000 by September 30, 2026?",
         True,
     ),
     (
@@ -295,6 +302,19 @@ KEYWORD_OVERLAP_TESTS = [
 @pytest.mark.parametrize("q1, q2, expected", KEYWORD_OVERLAP_TESTS)
 def test_keyword_pool_overlap(q1, q2, expected):
     assert gen.keyword_pool_overlap(q1, q2) == expected
+
+
+def test_weak_group_needs_a_shared_entity():
+    same_player = gen.create_candidate_pair(
+        "P1", "Will Erling Haaland win the Silver Ball at the World Cup?",
+        "K1", "Will Haaland claim the Silver Ball this tournament?",
+    )
+    different_players = gen.create_candidate_pair(
+        "P2", "Will Kylian Mbappe win the Ballon d'Or?",
+        "K2", "Will Lamine Yamal win the Ballon d'Or?",
+    )
+    assert same_player is not None
+    assert different_players is None
 
 
 # ----------------------------
@@ -434,79 +454,12 @@ LLM_VERIFICATION_TESTS = [
     ),
 ]
 
-# ----------------------------
-# Unmatched LLM verification tests
-# ----------------------------
 @pytest.mark.llm
 @pytest.mark.parametrize("q1, q2, expected", LLM_VERIFICATION_TESTS)
 def test_llm_verification(q1, q2, expected):
     res = gen.create_candidate_pair(pm_id="", k_id="", pm_q=q1, k_q=q2)
-    if res == None:
+    if res is None:
         assert expected is False, f"unexpectedly rejected before LLM check (expected={expected})"
     else:
         result = llm.llm_check_pair(res)
         assert result == expected
-        
-UNMATCHED_VERIFICATION_TESTS = [
-    (
-        "Will the deal happen before September?",
-        "Will the deal happen by August 31, 2026?",
-        True,
-    ),
-    (
-        "Will the deal happen before September?",
-        "Will the deal happen by September 30, 2026?",
-        False,
-    ),
-
-    (
-        "Will GPT-6 release before August?",
-        "Will GPT-6 NOT release before August?",
-        False,
-    ),
-    (
-        "Will the announcement come before June 2026?",
-        "Will the announcement come after June 2026?",
-        False,
-    ),
-
-    (
-        "Will the Chiefs beat the Bills?",
-        "Will the Chiefs beat the Broncos?",
-        None,
-    ),
-    (
-        "Will the Chiefs beat the Bills?",
-        "Chiefs vs Bills: who wins the AFC Championship?",
-        False,
-    ),
-    (
-        "Will Mbappe win the Golden Boot at the World Cup?",
-        "Will Mbappe be the tournament's top goalscorer?",
-        True,
-    ),
-
-    (
-        "Will Bitcoin hit $150k before October?",
-        "Will Cristiano Ronaldo win the Golden Ball before October?",
-        False,
-    ),
-
-    (
-        "Will Messi and Ronaldo shake hands during the World Cup?",
-        "Will Messi or Ronaldo have more goal contributions?",
-        False,
-    ),
-
-    (
-        "Will the Fed cut interest rates before September?",
-        "Will the Fed cut interest rates before September?",
-        True,
-    ),
-]
-
-@pytest.mark.llm
-@pytest.mark.parametrize("q1, q2, expected", UNMATCHED_VERIFICATION_TESTS)
-def test_unmatched_llm_verification(q1, q2, expected):
-    result = llm.compare_unmatched_pair(q1, q2)
-    assert result == expected

@@ -1,0 +1,4 @@
+httpx>=0.28
+spacy>=3.8
+pytest>=9.0
+# spaCy model (not on PyPI): python -m spacy download en_core_web_lg
