@@ -76,7 +76,9 @@ def test_rules_prompt_contains_every_piece_of_information():
     assert "YES means: Lamine Yamal" in prompt
     assert "YES means: the title as written" in prompt
     assert "outcomes: Yes / No" in prompt
-    assert "2026-12-31 23:59 UTC" in prompt
+    assert "2026-12-31 23:59" not in prompt and "closes:" not in prompt, (
+        "platform close times are bookkeeping, not part of the bet; showing them invites false differences"
+    )
     assert "Polymarket" in prompt and "Kalshi" in prompt
 
 

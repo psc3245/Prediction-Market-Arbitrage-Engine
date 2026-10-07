@@ -5,6 +5,7 @@ import os
 from datetime import datetime
 
 from generate_pairs import MatchResult, match
+from util import verdict_cache
 from util.log import LogLevel, set_level
 
 REPORT_DIR = "data"
@@ -69,6 +70,9 @@ def format_report(result: MatchResult) -> str:
     add("=" * 80)
     add("MATCHING PIPELINE REPORT")
     add("=" * 80)
+    if result.stopped_early:
+        add("")
+        add("  NOTE: stopped early after reaching --max-matches; the rest of the markets were not examined.")
     if not (result.kalshi_complete and result.pm_complete):
         partial = [n for n, ok in (("kalshi", result.kalshi_complete), ("polymarket", result.pm_complete)) if not ok]
         add("")
@@ -80,6 +84,8 @@ def format_report(result: MatchResult) -> str:
     add(f"  Blocking candidates      {result.potential_matches:,}")
     add(f"  Deterministic checks     {evaluated:,} evaluated -> {rejected:,} rejected, {accepted:,} sent to LLM")
     add(f"  LLM calls                {result.llm_calls:,}")
+    if result.cache_hits:
+        add(f"  Served from verdict cache  stage 1: {result.cache_hits.get('stage1', 0):,}   stage 2: {result.cache_hits.get('stage2', 0):,}")
     add(f"  Confirmed matches        {confirmed:,}  (kalshi pass={len(result.kalshi_matches):,}, pm pass={len(result.pm_matches):,})")
     add(f"  Runtime                  {result.runtime_seconds:,.1f}s")
 
@@ -140,10 +146,36 @@ def save_report(result: MatchResult, directory: str = REPORT_DIR) -> str:
     return path
 
 
-async def main(log_level: LogLevel) -> None:
+def open_checkpoint(directory: str = REPORT_DIR):
+    """Returns (path, on_confirm). on_confirm appends each confirmed pair to a JSONL file
+    immediately, so an interrupted or crashed run keeps everything found so far."""
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, f"confirmed_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jsonl")
+
+    def on_confirm(pair, elapsed_seconds: float) -> None:
+        record = pair_to_dict(pair)
+        record["confirmed_after_seconds"] = round(elapsed_seconds, 1)
+        with open(path, "a") as f:
+            f.write(json.dumps(record, default=str) + "\n")
+
+    return path, on_confirm
+
+
+async def main(log_level: LogLevel, max_matches: int | None = None, verdicts_path: str | None = None) -> None:
     set_level(log_level)
 
-    result = await match()
+    verdict_cache.use(verdicts_path)
+    if verdicts_path:
+        print(f"Verdict cache: {verdicts_path} (every LLM answer is saved there and reused on later runs)")
+
+    checkpoint_path, on_confirm = open_checkpoint()
+    print(f"Each confirmed pair is saved to {checkpoint_path} as it is found.")
+
+    try:
+        result = await match(max_matches=max_matches, on_confirm=on_confirm)
+    except KeyboardInterrupt:
+        print(f"\nInterrupted. Pairs confirmed so far are in {checkpoint_path}")
+        return
 
     print()
     print(format_report(result))
@@ -161,6 +193,13 @@ if __name__ == "__main__":
         default="low",
         help="log verbosity during the run (default: low)",
     )
+    parser.add_argument("--max-matches", type=int, default=None, help="stop once this many pairs are confirmed")
+    parser.add_argument("--verdicts", default=verdict_cache.DEFAULT_PATH,
+                        help=f"verdict cache file (default {verdict_cache.DEFAULT_PATH})")
+    parser.add_argument("--no-verdict-cache", action="store_true", help="ask the LLM everything, ignoring and not writing the cache")
     args = parser.parse_args()
 
-    asyncio.run(main(LogLevel[args.log.upper()]))
+    try:
+        asyncio.run(main(LogLevel[args.log.upper()], args.max_matches, None if args.no_verdict_cache else args.verdicts))
+    except KeyboardInterrupt:
+        pass

@@ -10,6 +10,12 @@ def normalize_text(text: str) -> str:
     text = re.sub(r"\s+", " ", text)
     return text.strip()
 
+# Longest gap, in characters, between "by" and the date it qualifies
+# ("by the end of December" is 14).
+MAX_BY_DISTANCE = 16
+_BY_GAP = re.compile(r"(?:\s+(?:the|end|of|day|date|close|closing))*\s+")
+
+
 def _get_nearest_qualifier(text: str, start: int, end: int) -> str | None:
     """
     Find the nearest deadline qualifier ('before', 'after', or 'by')
@@ -30,13 +36,9 @@ def _get_nearest_qualifier(text: str, start: int, end: int) -> str | None:
     matches = []
 
     for qualifier in ("before", "after", "by"):
-        search_start = 0
-
-        while True:
-            pos = window.find(qualifier, search_start)
-
-            if pos == -1:
-                break
+        # Whole words only: "by" must not match inside "Libya", "baby", "maybe".
+        for found in re.finditer(rf"\b{qualifier}\b", window):
+            pos = found.start()
 
             # Don't consider a qualifier that occurs inside the date itself
             if pos < date_start:
@@ -44,17 +46,31 @@ def _get_nearest_qualifier(text: str, start: int, end: int) -> str | None:
             elif pos >= date_end:
                 distance = pos - date_end
             else:
-                search_start = pos + 1
                 continue
 
-            matches.append((distance, qualifier))
-            search_start = pos + 1
+            # "by" is also the word for amounts ("cut rates by 25 bps in September",
+            # "win by more than 6.5 points"). It only qualifies a date when it sits
+            # right in front of it ("by August 31", "by the end of December").
+            if qualifier == "by":
+                if pos >= date_start or distance > MAX_BY_DISTANCE:
+                    continue
+                # Only filler words may sit between "by" and the date: "by 25 bps in
+                # September" has an amount and "in" in between, so it is not a deadline.
+                if not _BY_GAP.fullmatch(window[found.end():date_start]):
+                    continue
+
+            matches.append((distance, qualifier, pos < date_start))
 
     if not matches:
         return None
 
-    # Smallest distance = closest qualifier to the date
-    return min(matches, key=lambda x: x[0])[1]
+    # A qualifier qualifies the date that FOLLOWS it ("by Nov 30"). One after the date
+    # usually belongs to the next date phrase ("by Nov 30 - Before December 2026"),
+    # so qualifiers in front of the date win and the closest one among them is used.
+    in_front = [m for m in matches if m[2]]
+    candidates = in_front or matches
+
+    return min(candidates, key=lambda m: m[0])[1]
 
 def get_deadline(question: str) -> tuple | None:
 
@@ -252,6 +268,9 @@ def get_deadline(question: str) -> tuple | None:
     if year is None and month is None and day is None:
         return None
 
+    # A day written in the text, as opposed to the "first of the month" default below.
+    explicit_day = day is not None
+
     # ---------------------------------------------------------
     # Month without day -> first day of month
     # ---------------------------------------------------------
@@ -296,6 +315,11 @@ def get_deadline(question: str) -> tuple | None:
         date(int(year), int(month), int(day))
     except (TypeError, ValueError):
         return None
+
+    # "...on Dec 31" names that day, so it is included, like "by Dec 31". Without
+    # this the bare date would read as "before Dec 31" and end a day early.
+    if before_or_after is None and explicit_day:
+        before_or_after = "by"
 
     return (
         before_or_after,

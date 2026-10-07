@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from typing import Callable
 import time
 import spacy
 from util.match_markets import CandidatePair, CandidatePairGenerator, LLM_Verifier
@@ -8,6 +9,7 @@ from market_collection.kalshi_client import KalshiClient
 from market_collection.pm_client import PMClient
 
 PROGRESS_EVERY = 500
+PROGRESS_SECONDS = 60
 
 
 @dataclass
@@ -24,6 +26,10 @@ class MatchResult:
     # False when a platform's market list is partial (network trouble while fetching).
     kalshi_complete: bool = True
     pm_complete: bool = True
+    # True when the run stopped because it reached max_matches.
+    stopped_early: bool = False
+    # Verdicts served from the persistent verdict cache instead of Ollama.
+    cache_hits: dict = field(default_factory=dict)
 
     @property
     def confirmed(self) -> list[CandidatePair]:
@@ -34,8 +40,30 @@ class MatchResult:
         return sum(self.llm_outcomes.values())
 
 
+@dataclass
+class _RunState:
+    """Shared across the two passes: timing, the match limit and the checkpoint hook."""
+    started: float
+    max_matches: int | None = None
+    on_confirm: Callable | None = None
+    confirmed_total: int = 0
+    last_progress: float = 0.0
+
+    @property
+    def limit_reached(self) -> bool:
+        return self.max_matches is not None and self.confirmed_total >= self.max_matches
+
+    def elapsed(self) -> float:
+        return time.perf_counter() - self.started
+
+
+def _clock(seconds: float) -> str:
+    seconds = int(seconds)
+    return f"{seconds // 3600}h{seconds % 3600 // 60:02d}m{seconds % 60:02d}s"
+
+
 def _run_pass(label, sources, lookup_table, generator, verifier,
-              source_matched, candidate_matched, evaluate, rejected_pairs):
+              source_matched, candidate_matched, evaluate, rejected_pairs, run):
     """Match each source market against the opposite platform.
 
     `evaluate(source, candidate)` returns a CandidatePair or None.
@@ -48,7 +76,12 @@ def _run_pass(label, sources, lookup_table, generator, verifier,
     candidate_total = 0
     processed = 0
 
+    total_sources = len(sources)
+
     for source in sources:
+        if run.limit_reached:
+            break
+
         source_id = source.market.market_id
 
         if source_id in source_matched:
@@ -90,6 +123,16 @@ def _run_pass(label, sources, lookup_table, generator, verifier,
                 confirmed.append(pair)
                 source_matched.add(source_id)
                 candidate_matched.add(candidate_id)
+                run.confirmed_total += 1
+
+                log(
+                    LogLevel.LOW,
+                    f"[match] CONFIRMED #{run.confirmed_total} after {_clock(run.elapsed())}\n"
+                    f"    K {pair.kalshi_id}: {pair.kalshi_question[:120]}\n"
+                    f"    P {pair.polymarket_id}: {pair.polymarket_question[:120]}",
+                )
+                if run.on_confirm:
+                    run.on_confirm(pair, run.elapsed())
                 break
 
             if verdict is False:
@@ -104,12 +147,17 @@ def _run_pass(label, sources, lookup_table, generator, verifier,
                 f"potential_matches={len(rows)} candidate_pairs={len(pairs)}",
             )
 
-        if processed % PROGRESS_EVERY == 0:
+        now = time.perf_counter()
+        if now - run.last_progress >= PROGRESS_SECONDS:
+            run.last_progress = now
+            llm_calls = sum(verifier.call_outcomes.values())
+            minutes = max(run.elapsed() / 60, 1e-9)
             log(
                 LogLevel.LOW,
-                f"[match] {label} progress | markets={processed} "
-                f"potential={potential_total} candidates={candidate_total} "
-                f"confirmed={len(confirmed)}",
+                f"[match] {_clock(run.elapsed())} | {label} {processed:,}/{total_sources:,} markets | "
+                f"candidates={candidate_total:,} | LLM calls={llm_calls:,} ({llm_calls / minutes:.1f}/min) | "
+                f"confirmed={run.confirmed_total}"
+                + (f"/{run.max_matches}" if run.max_matches else ""),
             )
 
     log(
@@ -124,8 +172,14 @@ def _run_pass(label, sources, lookup_table, generator, verifier,
     return confirmed, potential_total, candidate_total
 
 
-async def match() -> MatchResult:
+async def match(max_matches: int | None = None, on_confirm: Callable | None = None) -> MatchResult:
+    """Run the pipeline.
+
+    max_matches: stop as soon as this many pairs are confirmed (None = run to the end).
+    on_confirm(pair, elapsed_seconds): called after each confirmed pair, e.g. to checkpoint it.
+    """
     started = time.perf_counter()
+    run = _RunState(started=started, max_matches=max_matches, on_confirm=on_confirm, last_progress=started)
 
     nlp = spacy.load("en_core_web_lg")
 
@@ -170,14 +224,14 @@ async def match() -> MatchResult:
         "kalshi", kalshi_processed, lookup_table, generator, verifier,
         kalshi_matched_ids, pm_matched_ids,
         lambda source, candidate: generator.evaluate(pm=candidate, k=source),
-        rejected_pairs,
+        rejected_pairs, run,
     )
 
     pm_matches, potential_p, candidates_p = _run_pass(
         "pm", pm_processed, lookup_table, generator, verifier,
         pm_matched_ids, kalshi_matched_ids,
         lambda source, candidate: generator.evaluate(pm=source, k=candidate),
-        rejected_pairs,
+        rejected_pairs, run,
     )
 
     return MatchResult(
@@ -192,4 +246,6 @@ async def match() -> MatchResult:
         runtime_seconds=time.perf_counter() - started,
         kalshi_complete=kalshi_complete,
         pm_complete=pm_complete,
+        stopped_early=run.limit_reached,
+        cache_hits=dict(getattr(verifier, "cache_hits", {})),
     )

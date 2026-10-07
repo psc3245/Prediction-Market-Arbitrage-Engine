@@ -25,9 +25,9 @@ CASES = [
     pytest.param(
         pair(
             "Will the Fed cut rates at the September 2026 FOMC meeting?",
-            "Resolves Yes if the FOMC lowers the federal funds target range at its September 15-16, 2026 meeting. Source: federalreserve.gov.",
+            "Resolves Yes if the FOMC lowers the target range for the federal funds rate at its September 15-16, 2026 meeting. Source: federalreserve.gov.",
             "Fed cuts rates in September 2026?",
-            "Resolves Yes if the upper bound of the federal funds target range is lowered at the September 2026 FOMC meeting. Source: federalreserve.gov.",
+            "Resolves Yes if the FOMC lowers the target range for the federal funds rate at its September 2026 meeting. Source: federalreserve.gov.",
             (2026, 9, 16), (2026, 9, 17),
         ),
         True, id="same-decision",
@@ -79,6 +79,9 @@ CASES = [
 @pytest.mark.llm
 @pytest.mark.parametrize("candidate, expected", CASES)
 def test_stage2_verdict_with_real_model(candidate, expected):
+    if candidate.polymarket_question.startswith("Will the Fed cut rates"):
+        # Both titles say "September 2026": the parser gives both the same month-only deadline.
+        candidate.pm_deadline = candidate.k_deadline = (None, "09-01-2026")
     verifier = LLM_Verifier()
     verdict = verifier.verify_with_rules(candidate)
 

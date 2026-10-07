@@ -58,6 +58,27 @@ is printed if either market list was partial.
 
 Log verbosity is the global `LOG_LEVEL` in `util/log.py` (`OFF`, `LOW`, `HIGH`).
 
+### Verdict cache
+
+Every LLM answer (stage 1 and stage 2, with its reasons) is appended to
+`data/verdicts.jsonl` the moment it is produced, and reused on later runs, so a
+rerun after a code change only asks the model about pairs it has never seen.
+Each verdict is keyed by a hash of everything the model saw (model, system
+prompt, rendered prompt, options), so changing a prompt, a market's rules or the
+model invalidates the old answer automatically. Only definitive true/false
+answers are stored, never failures.
+
+```bash
+python main.py --verdicts path/to/file.jsonl   # use a different cache file
+python main.py --no-verdict-cache              # ask everything again, read/write nothing
+python run_sample.py --review-rejections       # list the stage-2 rejections saved in the cache
+```
+
+### Deadlines
+
+Two deadlines must end on the same day. "By X" includes X and "before X" does
+not, so "before Jan 1" matches "by Dec 31" but not "before Dec 31".
+
 ## Looking at the output: `run_sample.py`
 
 ```bash

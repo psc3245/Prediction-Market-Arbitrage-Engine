@@ -1,4 +1,6 @@
-TOLERANCE_DAYS = 1
+# Two deadlines must end on the same day. A one-day gap is a real difference
+# (an event on that day resolves one market and not the other).
+TOLERANCE_DAYS = 0
 
 MIN_ENTITY_LENGTH = 2
 

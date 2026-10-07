@@ -186,7 +186,9 @@ CANDIDATE_PAIR_TESTS = [
         "2100070",
         "GPT-5.6 released by July 31, 2026?",
         "KXGPT-OPENB-26JUL31",
-        "Will OpenAI release GPT-5.6 before Jul 31, 2026?",
+        # "by Jul 31" includes Jul 31 and "before Aug 1" is the same window.
+        # ("before Jul 31" would end a day earlier: see test_deadline_boundaries.py.)
+        "Will OpenAI release GPT-5.6 before Aug 1, 2026?",
         True,
     ),
     (
