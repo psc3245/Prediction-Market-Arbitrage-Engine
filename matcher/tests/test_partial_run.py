@@ -263,7 +263,7 @@ def test_stage2_rejections_are_recorded_and_saved(tmp_path, monkeypatch):
 
     rejected = types.SimpleNamespace(
         kalshi_id="K1", polymarket_id="P-bad", kalshi_question="kq", polymarket_question="pq",
-        stage2_reasons=["different deadline"], stage1_reason="same", same_matchup=False,
+        stage2_reasons=["different deadline"], stage2_risks=[], stage1_reason="same", same_matchup=False,
         k_yes_label="", pm_yes_label="", pm_outcomes=(), pm_source_id="P-bad", pm_outcome_index=0,
         pm_close_time=None, k_close_time=None,
     )

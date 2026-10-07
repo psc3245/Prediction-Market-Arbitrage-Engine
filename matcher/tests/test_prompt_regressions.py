@@ -32,12 +32,13 @@ def test_stage1_prompt_names_each_false_positive_class(phrase):
 
 
 @pytest.mark.parametrize("phrase", [
-    "6. Qualifiers that change the question",
-    "7. Exact value versus bucket, and category",
     '"next"',
-    "announces departure",
-    "exactly 25 bps",
-    "head of state",
+    "ANNOUNCED",
+    '"Exactly 25" is not "1 to 25"',
+    '"global" versus "US"',
+    "NEVER invent a difference",
+    '"risk"',
+    "deadline from the title",
 ])
 def test_stage2_prompt_names_each_false_positive_class(phrase):
     assert phrase in mm.RULES_SYSTEM_PROMPT

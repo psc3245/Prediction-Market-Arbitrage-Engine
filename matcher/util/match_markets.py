@@ -2,6 +2,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from collections import Counter, namedtuple
 import json
+import re
 import time
 import httpx
 import util.constants as constants
@@ -43,6 +44,8 @@ class CandidatePair:
     # Why each LLM stage approved the pair (audit trail).
     stage1_reason: str | None = None
     stage2_reasons: list[str] = field(default_factory=list)
+    # Fine print that differs between the two markets but does not make them different bets.
+    stage2_risks: list[str] = field(default_factory=list)
 
 
 _RawMarket = namedtuple("_RawMarket", "platform market_id question match_key url")
@@ -212,7 +215,9 @@ OLLAMA_URL = "http://localhost:11434/api/generate"
 OLLAMA_MODEL = "qwen2.5:14b"
 OLLAMA_ATTEMPTS = 3
 OLLAMA_RETRY_DELAY = 2.0
-RULES_CHAR_LIMIT = 3000
+# Only the start of each rules text is shown: the core condition comes first, and the long
+# tail of tie-break / source boilerplate is where the model starts inventing differences.
+RULES_CHAR_LIMIT = 1500
 
 
 def _sleep(seconds: float) -> None:
@@ -246,24 +251,74 @@ You are verifying whether two prediction market questions describe the exact sam
 
 
 RULES_SYSTEM_PROMPT = """
-You are the final safety check before two prediction markets on different platforms are treated as the SAME bet. A mistake here means real money on mismatched positions, so be strict and conservative.
+You decide whether two prediction markets on different platforms are the SAME bet: in every realistic real-world outcome, YES wins on market A exactly when YES wins on market B. A wrong match is costly, but so is rejecting a true match just because two platforms word the same thing differently, so judge the substance, not the wording.
 
-Two markets are the same bet only if, in every realistic real-world outcome, YES wins on market A exactly when YES wins on market B.
+DIFFERENT BET (these make same_resolution false) - the real-world event or the YES condition is not the same:
+1. Subject: a different person, team, asset, office, location or event.
+2. Condition and numbers: a different measure or threshold. "At least N" and "more than N" differ. "Above" and "below" are opposite. "Closing price" and "touches at any time" differ. "Exactly 25" is not "1 to 25". "Top 5" is not "top 10".
+3. Scope and category: a different leaderboard, category, edition, league, gender, season, region ("global" versus "US") or list.
+4. Qualifiers that change the question: relative or ranking words ("next", "first", "last", "any", "all", "most", "best") make a different bet, and something being ANNOUNCED differs from it HAPPENING ("announces departure" versus "leaves office").
+5. Side: YES on A must pay out exactly when YES on B pays out, not for the opposite team or option.
+6. Timing: a different event date or window. Each market may show a "deadline from the title" line computed with exact calendar rules; two markets with the same "last day included" have the same deadline whatever the wording ("before January 1, 2027" equals "by December 31, 2026"). Flag timing only if those lines differ or the rules define different event dates.
 
-Compare these carefully, using the full resolution rules when they are provided:
-1. Subject: the same person, team, asset, office, location and event.
-2. Condition and numbers: the same measure and thresholds. "At least N" and "more than N" differ. "Above" and "below" are opposite. "Close price" and "touches at any time" differ. A range is not a threshold.
-3. Time window: the same event dates, start and end, deadline and time zone. Each market may show a "deadline from the title" line, computed with exact calendar rules: use it instead of re-deriving dates from the title wording. Two markets with the same "last day included" have the SAME deadline even if one says "before January 1, 2027" and the other "by December 31, 2026". Flag a timing difference only if those lines differ or the RULES define different event dates, windows or time zones.
-4. Resolution source and method: the same authority or data source, and the same treatment of ties, postponements, cancellations, early resolution and partial results.
-5. YES alignment: YES on A pays out exactly when YES on B pays out, not the opposite side and not a different team's win. A market whose YES means a specific outcome label must be compared with the other market's matching label.
-6. Qualifiers that change the question: relative or ranking words ("next", "first", "last", "any", "all", "most", "best", "at least one") make a different bet from one without them. "Trump leaves office before 2027" and "Trump is the NEXT world leader to leave office before 2027" are different bets. Also compare whether the market is about something being ANNOUNCED or about it actually HAPPENING ("announces departure" versus "leaves office", "announces" versus "releases"): they differ.
-7. Exact value versus bucket, and category: "exactly 25 bps" and "1-25 bps" differ, as do "top 5" and "top 10". A specific leaderboard, category, edition, league, gender or season must be the same on both sides ("Math Arena score" versus an overall arena score, men's versus women's, 2026 versus the 2025-26 season). Different titles for an office ("head of state", "head of government", "leader") match only if the rules clearly mean the same person.
+NOT a different bet (never reject for these; if you notice one, list it as kind "risk"): different wording for the same thing; which authority or data source is named; tie-break, cancellation, postponement or refund rules; the exact hour or time zone of a deadline; platform fine print; a point on which one market is simply silent.
 
-Work in this order: first write one precise sentence for each market stating exactly when YES wins (a_yes_when, b_yes_when), keeping every specific: the category or leaderboard, the numbers, the dates, the named people or teams. Then compare those two sentences item by item and list every material difference. Only then decide.
-
-Each entry of "differences" is an object {"kind": ..., "detail": ...}. The kind is one of "timing" (ONLY differences about dates or time windows), "subject", "threshold", "category", "source", "yes_alignment" or "other". List only MATERIAL differences (an empty list means you found none). If a market's rules are missing, judge from its title and mention that in "reason". If anything material differs or you are unsure, set "same_resolution" to false.
+How to answer:
+- First write one precise sentence per market saying exactly when YES wins (a_yes_when, b_yes_when), keeping every specific. Then compare the two sentences.
+- NEVER invent a difference. Report a difference only if both markets' own text shows it. If one market's text says nothing about a point, that is not a difference.
+- Each entry of "differences" is {"kind": ..., "detail": ...}. The kind is one of "timing" (dates or windows only), "subject", "threshold", "category", "yes_alignment", "risk" or "other". An empty list means the markets are the same bet.
+- Set "same_resolution" to true when none of the DIFFERENT BET items 1-6 applies. If a market's rules are missing, judge from its title and say so in "reason".
 """
 
+
+# Differences that are fine print, not a different bet: kept as notes, never a reason to reject.
+RISK_KINDS = {"risk", "source", "resolution"}
+
+_MONTH = (
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|"
+    r"sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+)
+
+# "Market A does not specify X while Market B does": one market staying silent is not a
+# difference in the bet. ("does not REQUIRE X" is a real difference and is not matched.)
+_SILENCE = re.compile(
+    r"\b(?:does not|doesn't|did not|do not|don't)\s+(?:explicitly\s+)?(?:specify|mention|state|say|define|address)\b"
+    r"|\bnot\s+(?:specified|mentioned|stated|defined|addressed)\b|\bno mention\b|\bsilent\b"
+    r"|\bspecificity\b|\b(?:more|less) specific\b",
+    re.IGNORECASE,
+)
+
+# Silence about a SUBJECT detail (the opponent's name, the artist) is wording. Silence about a
+# category, number or side ("A does not specify a category, B says Math") can be a real difference.
+SILENCE_KINDS = {"subject", "other"}
+
+# Cancellation / tie / postponement / multiple-winner handling: fine print on both platforms.
+_FINE_PRINT = re.compile(
+    r"\b(?:cancel\w*|postpone\w*|rescheduled?|forfeit\w*|walkover|refund\w*|void\w*|50-?50|"
+    r"ties?|tied|tie[- ]?break\w*|multiple winners|no winner|no contest|resolution sources?|data sources?|"
+    r"resolution deadline|resolution date)\b",
+    re.IGNORECASE,
+)
+
+# Words showing a complaint is about the bet itself, so fine-print handling must not swallow it.
+_REAL_DIFFERENCE = re.compile(
+    r"\b(?:announce\w*|any period|verifiable|restriction\w*|global|exactly|at least|at most|more than|less than|"
+    r"top \d+|category|leaderboard|opponent|different (?:person|team|player|asset))\b",
+    re.IGNORECASE,
+)
+
+# A complaint about nothing but dates ("before Oct 16" vs "by Oct 15").
+_DATE_LIKE = re.compile(
+    rf"\b{_MONTH}\.?\s+\d{{1,2}}\b|\b\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?{_MONTH}\b|\bdeadlines?\b|\btime zones?\b|\b11:59\b",
+    re.IGNORECASE,
+)
+
+# Words that mean the complaint is about more than the date, so it must not be set aside.
+_NOT_JUST_DATES = re.compile(
+    r"\b(?:announce\w*|resign\w*|depart\w*|any period|verifiable|restriction\w*|global|exactly|at least|at most|"
+    r"more than|less than|top \d+|category|tie[- ]?break\w*)\b",
+    re.IGNORECASE,
+)
 
 _USE_SHARED_CACHE = object()
 
@@ -483,7 +538,7 @@ class LLM_Verifier:
             '{"a_yes_when": "one sentence: exactly when YES wins on market A, naming the category, '
             'leaderboard, numbers and dates", '
             '"b_yes_when": "the same for market B", '
-            '"differences": [{"kind": "timing|subject|threshold|category|source|yes_alignment|other", '
+            '"differences": [{"kind": "timing|subject|threshold|category|yes_alignment|risk|other", '
             '"detail": "each material difference between the two sentences above"}], '
             '"same_resolution": true or false, "yes_aligned": true or false, "reason": "one sentence"}'
         )
@@ -521,8 +576,15 @@ class LLM_Verifier:
         return data
 
     @staticmethod
-    def _normalize_differences(raw: list) -> list[tuple[str, str]]:
-        """Entries may be {"kind": .., "detail": ..} objects or plain strings (kind "other")."""
+    def _normalize_differences(raw: list, timing_settled: bool = False) -> list[tuple[str, str]]:
+        """Entries may be {"kind": .., "detail": ..} objects or plain strings (kind "other").
+
+        Three reclassifications, all for complaints the 14B model produces by mistake:
+        - one market merely not mentioning a subject detail is wording, not a difference;
+        - how cancellations, ties, postponements or multiple winners are handled is fine print;
+        - when the title deadlines are already known to match, a complaint that is only about
+          dates is timing, whatever label the model gave it.
+        """
         found = []
         for item in raw:
             if isinstance(item, dict):
@@ -530,23 +592,58 @@ class LLM_Verifier:
                 detail = str(item.get("detail") or "").strip()
             else:
                 kind, detail = "other", str(item).strip()
-            if detail:
-                found.append((kind, detail))
+            if not detail:
+                continue
+
+            if kind in SILENCE_KINDS and _SILENCE.search(detail):
+                kind = "risk"
+            elif kind not in RISK_KINDS and _FINE_PRINT.search(detail) and not _REAL_DIFFERENCE.search(detail):
+                kind = "risk"
+            elif (
+                timing_settled
+                and kind not in RISK_KINDS
+                and _DATE_LIKE.search(detail)
+                and not _NOT_JUST_DATES.search(detail)
+            ):
+                kind = "timing"
+
+            found.append((kind, detail))
         return found
 
     @staticmethod
-    def _answer_passes(answer: dict, differences: list[tuple[str, str]], timing_settled: bool) -> bool:
-        if not answer["yes_aligned"]:
-            return False
+    def _labels_disagree(pair: CandidatePair) -> bool:
+        """True when both markets name what YES means and the two names share no word
+        ("Lakers" vs "Celtics"): a mix-up of sides is then possible and must be ruled out."""
+        def words(label: str) -> set[str]:
+            return {w for w in text_extraction.normalize_text(label or "").split() if w not in constants.NOISE_WORDS}
 
-        material = [d for d in differences if not (timing_settled and d[0] == "timing")]
+        pm_words, k_words = words(pair.pm_yes_label), words(pair.k_yes_label)
+        return bool(pm_words) and bool(k_words) and not (pm_words & k_words)
+
+    @staticmethod
+    def _answer_passes(answer: dict, differences: list[tuple[str, str]], timing_settled: bool,
+                       strict_alignment: bool = False) -> bool:
+        material = [
+            d for d in differences
+            if d[0] not in RISK_KINDS and not (timing_settled and d[0] == "timing")
+        ]
         if material:
             return False
 
-        # No material difference is left. If the model still said "not the same" it
-        # must have listed the (set-aside) timing differences as the reason; a bare
-        # "not the same" with nothing listed stays a rejection.
-        return answer["same_resolution"] or bool(differences)
+        # When the two YES options could be opposite sides, the model's own alignment flag
+        # is binding even if it explains nothing.
+        if strict_alignment and not answer["yes_aligned"]:
+            return False
+
+        # The model listed what it found and none of it is a different bet (only fine
+        # print or already-settled timing). Its own true/false flags often contradict
+        # such a list ("yes_aligned: false" with no alignment problem listed), so the
+        # listed evidence decides. With nothing listed, its flags are all there is, and
+        # a bare "not the same" or "not aligned" stays a rejection.
+        if differences:
+            return True
+
+        return answer["same_resolution"] and answer["yes_aligned"]
 
     def verify_with_rules(self, pair: CandidatePair) -> bool | None:
         """Second, stricter check of a pair stage 1 approved.
@@ -583,10 +680,14 @@ class LLM_Verifier:
         # deterministic stage already settled; the model is unreliable at it, so a
         # "timing" objection is set aside when the title deadlines end on the same day.
         timing_settled = same_deadline_window(pair.pm_deadline, pair.k_deadline)
-        differences = [self._normalize_differences(a["differences"]) for a in answers]
+        differences = [self._normalize_differences(a["differences"], timing_settled) for a in answers]
+        pair.stage2_risks = list(dict.fromkeys(
+            detail for found in differences for kind, detail in found if kind in RISK_KINDS
+        ))
 
+        strict_alignment = self._labels_disagree(pair)
         passed = all(
-            self._answer_passes(answer, found, timing_settled)
+            self._answer_passes(answer, found, timing_settled, strict_alignment)
             for answer, found in zip(answers, differences)
         )
 

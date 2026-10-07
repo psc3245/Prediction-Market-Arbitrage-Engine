@@ -36,6 +36,7 @@ def pair_to_dict(pair) -> dict:
         "close_time_delta_days": close_time_delta_days(pair),
         "stage1_reason": pair.stage1_reason,
         "stage2_reasons": pair.stage2_reasons,
+        "stage2_risks": pair.stage2_risks,
     }
 
 
@@ -133,6 +134,8 @@ def format_report(result: MatchResult) -> str:
             add(f"      stage 1: {pair.stage1_reason}")
         for reason in pair.stage2_reasons:
             add(f"      stage 2: {reason}")
+        for risk in pair.stage2_risks:
+            add(f"      fine print differs: {risk}")
 
     return "\n".join(lines)
 
