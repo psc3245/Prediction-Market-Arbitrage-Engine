@@ -4,10 +4,9 @@ from urllib.parse import urlencode
 
 import httpx
 
-from models import Market, MarketClient
 from util.log import log, LogLevel
 from market_collection.common import (
-    iter_pages, parse_iso, to_float, utc_now, window,
+    Market, MarketClient, iter_pages, parse_iso, to_float, utc_now, window,
 )
 
 PM_URL = "https://gamma-api.polymarket.com/markets/keyset"

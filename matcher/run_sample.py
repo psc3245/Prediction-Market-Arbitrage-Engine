@@ -25,7 +25,7 @@ from collections import Counter
 from dataclasses import fields
 
 import generate_pairs
-from models import Market
+from market_collection.common import Market
 from main import format_report, open_checkpoint, pair_to_dict, save_report
 from util import verdict_cache
 from util.log import LogLevel, set_level

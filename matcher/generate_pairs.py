@@ -8,7 +8,6 @@ from util.log import log, LogLevel
 from market_collection.kalshi_client import KalshiClient
 from market_collection.pm_client import PMClient
 
-PROGRESS_EVERY = 500
 PROGRESS_SECONDS = 60
 
 

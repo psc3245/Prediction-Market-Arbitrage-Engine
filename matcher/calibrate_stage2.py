@@ -15,7 +15,6 @@ import json
 import pickle
 import random
 import time
-from collections import Counter
 
 import spacy
 

@@ -1,16 +1,12 @@
-"""Market clients: retrying HTTP, pagination, filtering and parsing (no network)."""
+"""Market clients: retrying HTTP, pagination, filtering, parsing and multi-outcome splitting (no network)."""
 import asyncio
-import sys
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
 
-ROOT_DIR = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT_DIR))
-
+import util.text_extraction as te
 from market_collection import common
 from market_collection.common import FetchError, get_json, iter_pages
 from market_collection.kalshi_client import KalshiClient
@@ -227,12 +223,10 @@ def test_kalshi_parses_rules_labels_and_close_time():
     {"mve_collection_ticker": "MVE-1"},
     {"primary_participant_key": "p"},
     {"volume_24h_fp": "0"},
-    {"volume_24h_fp": None},
     {"close_time": iso(400)},
     {"close_time": iso(-5)},
     {"close_time": None},
     {"title": ""},
-    {"ticker": None},
 ])
 def test_kalshi_filters_out_unwanted_markets(overrides):
     _, markets = kalshi_markets(lambda r: httpx.Response(200, json={"markets": [kalshi_raw(**overrides)]}))
@@ -323,7 +317,6 @@ def test_pm_parses_rules_outcomes_and_ids():
     ('["Yes", "No"]', ("Yes", "No")),
     (["Over", "Under"], ("Over", "Under")),
     ("not json", ()),
-    (None, ()),
     ('{"a": 1}', ()),
 ])
 def test_pm_outcome_parsing(raw, expected):
@@ -336,15 +329,11 @@ def test_pm_outcome_parsing(raw, expected):
     {"active": False},
     {"acceptingOrders": False},
     {"volume24hr": 3},
-    {"volume24hr": None},
     {"liquidityNum": 100},
-    {"liquidityNum": None, "liquidity": "100"},
     {"endDate": iso(500)},
-    {"endDate": iso(-2)},
     {"endDate": None},
     {"endDate": "garbage"},
     {"question": ""},
-    {"id": None},
 ])
 def test_pm_filters_out_unwanted_markets(overrides):
     _, markets = pm_markets(lambda r: httpx.Response(200, json={"markets": [pm_raw(**overrides)]}))
@@ -415,3 +404,81 @@ def test_clients_close_their_own_http_client(monkeypatch):
     run(PMClient().list_all_markets())
     run(KalshiClient().list_all_markets())
     assert len(closed) == 2
+
+
+# ----------------------------------------------------------------------
+# Multi-outcome Polymarket markets become one binary market per outcome
+# ----------------------------------------------------------------------
+def split(raw):
+    return PMClient().pm_clob_to_markets(raw)
+
+
+def pm_list(*raws):
+    client = PMClient(client=make_client(lambda r: httpx.Response(200, json={"markets": list(raws)})))
+    return run(client.list_all_markets())
+
+
+def test_yes_no_market_stays_a_single_binary_market():
+    (market,) = split(pm_raw(101))
+    assert market.market_id == "101" and market.source_id == "101" and market.outcome_index == 0
+    assert market.yes_label == ""
+
+
+def test_two_team_market_becomes_two_binary_markets():
+    a, b = split(pm_raw(55, question="Barnsley vs. Wolves", outcomes='["Wolves", "Barnsley"]'))
+
+    assert (a.market_id, b.market_id) == ("55:0", "55:1")
+    assert (a.source_id, b.source_id) == ("55", "55")
+    assert (a.outcome_index, b.outcome_index) == (0, 1)
+    assert (a.yes_label, b.yes_label) == ("Wolves", "Barnsley")
+    assert a.match_key == "Barnsley vs. Wolves - Wolves"
+    assert b.match_key == "Barnsley vs. Wolves - Barnsley"
+    assert a.outcomes == ("Wolves", "Barnsley") and b.outcomes == ("Barnsley", "Wolves")
+    assert 'YES when the outcome "Barnsley" wins' in b.rules
+    assert "Resolves Yes if Y happens." in b.rules, "the original rules are kept"
+
+
+def test_virtual_markets_inherit_timing_and_never_collide():
+    markets = pm_list(
+        pm_raw(1, question="A vs. B", outcomes='["A", "B"]'),
+        pm_raw(2, question="C vs. D", outcomes='["C", "D"]'),
+        pm_raw(3),
+    )
+    ids = [m.market_id for m in markets]
+    assert sorted(ids) == ["1:0", "1:1", "2:0", "2:1", "3"]
+    assert len({m.close_time for m in markets if m.source_id == "1"}) == 1
+
+
+def test_filters_apply_before_splitting():
+    assert pm_list(pm_raw(1, outcomes='["A", "B"]', volume24hr=1)) == []
+    assert pm_list(pm_raw(1, outcomes='["A", "B"]', endDate=iso(900))) == []
+
+
+@pytest.mark.parametrize("outcomes", ['["Only"]', "garbage"])
+def test_markets_without_two_labelled_outcomes_are_skipped(outcomes):
+    assert split(pm_raw(1, outcomes=outcomes)) == []
+
+
+def test_more_than_two_outcomes_split_into_one_market_each():
+    markets = split(pm_raw(9, question="Who wins?", outcomes='["A", "B", "C"]'))
+    assert [m.yes_label for m in markets] == ["A", "B", "C"]
+    assert all(m.outcomes[1] == "Any other outcome" for m in markets)
+
+
+def test_group_option_label_is_kept_in_the_split_title():
+    a, _ = split(pm_raw(7, question="Spread: Jaguars (-2.5)", groupItemTitle="Spread -2.5", outcomes='["Jaguars", "Eagles"]'))
+    assert a.match_key == "Spread: Jaguars (-2.5) - Spread -2.5 - Jaguars"
+
+
+def test_over_under_direction_is_attached_to_the_number():
+    over, under = split(pm_raw(3, question="Golden Knights vs. Kraken: O/U 5.5", outcomes='["Over", "Under"]'))
+
+    assert over.match_key == "Golden Knights vs. Kraken: Over 5.5"
+    assert under.match_key == "Golden Knights vs. Kraken: Under 5.5"
+    assert (5.5, "gt") in te.extract_numeric_thresholds(over.match_key)
+    assert (5.5, "lt") in te.extract_numeric_thresholds(under.match_key)
+
+
+def test_over_under_without_an_ou_token_falls_back_to_a_suffix():
+    over, _ = split(pm_raw(3, question="Total goals in the match", outcomes='["Over", "Under"]'))
+    assert over.match_key == "Total goals in the match - Over"

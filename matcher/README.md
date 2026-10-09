@@ -100,6 +100,6 @@ pytest tests/ -m llm         # needs Ollama running (slow: stage 2 prompts are l
 
 ## Adding a platform
 
-Write a `MarketClient` (see `models.py`) whose `list_all_markets()` returns
+Write a `MarketClient` (see `market_collection/common.py`) whose `list_all_markets()` returns
 `Market` objects; `market_collection/common.py` has the retrying HTTP and
 pagination helpers. N-platform matching is the next phase and is not wired up yet.

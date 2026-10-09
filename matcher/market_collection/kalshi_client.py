@@ -2,10 +2,9 @@ from urllib.parse import urlencode
 
 import httpx
 
-from models import MarketClient, Market
 from util.log import log, LogLevel
 from market_collection.common import (
-    iter_pages, parse_iso, to_float, utc_now, window,
+    Market, MarketClient, iter_pages, parse_iso, to_float, utc_now, window,
 )
 
 KALSHI_URL = "https://external-api.kalshi.com/trade-api/v2/markets"

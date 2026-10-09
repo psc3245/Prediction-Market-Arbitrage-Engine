@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from collections import Counter, namedtuple
+from collections import Counter
 import json
 import re
 import time
@@ -9,7 +9,7 @@ import util.constants as constants
 import util.text_extraction as text_extraction
 import util.verdict_cache as verdict_cache
 from util.log import log, LogLevel
-from util.market_processor import MarketPreprocessor, ProcessedMarket
+from util.market_processor import ProcessedMarket
 
 
 @dataclass
@@ -46,9 +46,6 @@ class CandidatePair:
     stage2_reasons: list[str] = field(default_factory=list)
     # Fine print that differs between the two markets but does not make them different bets.
     stage2_risks: list[str] = field(default_factory=list)
-
-
-_RawMarket = namedtuple("_RawMarket", "platform market_id question match_key url")
 
 
 def deadlines_match(before_or_after1, d1, before_or_after2, d2) -> bool:
@@ -99,27 +96,9 @@ class CandidatePairGenerator:
     def __init__(self, nlp):
         self.NLP = nlp
         self.reject_reasons = Counter()
-        self._preprocessor = MarketPreprocessor(nlp)
 
     def deadlines_match(self, before_or_after1, d1, before_or_after2, d2):
         return deadlines_match(before_or_after1, d1, before_or_after2, d2)
-
-    def has_even_negation(self, q1):
-        return text_extraction.negation_parity(q1)
-
-    def keyword_pool_overlap(self, pm_q, k_q):
-        """True when both questions share at least one STRONG keyword group."""
-        shared = (
-            text_extraction.get_keyword_group_ids(pm_q)
-            & text_extraction.get_keyword_group_ids(k_q)
-        )
-        return bool(shared - constants.WEAK_KEYWORD_GROUP_IDS)
-
-    def create_candidate_pair(self, pm_id, pm_q, k_id, k_q):
-        """Convenience wrapper for raw question strings."""
-        pm = self._preprocessor.preprocess(_RawMarket("polymarket", pm_id, pm_q, pm_q, ""))
-        k = self._preprocessor.preprocess(_RawMarket("kalshi", k_id, k_q, k_q, ""))
-        return self.evaluate(pm, k)
 
     def evaluate(self, pm: ProcessedMarket, k: ProcessedMarket):
         """Cheap deterministic checks on two preprocessed markets.
