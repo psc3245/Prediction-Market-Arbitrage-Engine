@@ -1,116 +1,119 @@
-from models import MarketClient, Market
-from datetime import datetime
+from urllib.parse import urlencode
+
 import httpx
-import asyncio
-import time
 
+from util.log import log, LogLevel
+from market_collection.common import (
+    Market, MarketClient, iter_pages, parse_iso, to_float, utc_now, window,
+)
 
-today = int(time.time())
-one_twenty_days = today + (120 * 24 * 60 * 60)
-KALSHI_API_URL = f"https://external-api.kalshi.com/trade-api/v2/markets?status=open&mve_filter=exclude&min_close_ts={today}&max_close_ts={one_twenty_days}"
+KALSHI_URL = "https://external-api.kalshi.com/trade-api/v2/markets"
 VOLUME_THRESHOLD = 1
+PAGE_SIZE = 1000
+
 
 class KalshiClient(MarketClient):
-    def __init__(self):
-        self.http_client = httpx.Client(timeout=10)
-        self.async_client = httpx.AsyncClient(timeout=10)
-    
-    async def list_all_markets(self):
-        markets = []
-        cursor = None
-        begin = int(time.time())
-        count_429 = 0
-        seen_cursors = set()
-        page = 0
+    def __init__(self, client: httpx.AsyncClient | None = None):
+        self._injected_client = client
+        self.complete = True
+        self.skipped = 0
 
-        while True:
-            page += 1
-            url = f"{KALSHI_API_URL}&limit=1000"
-            if cursor:
-                url += f"&cursor={cursor}"
-            try:
-                response = await self.async_client.get(url)
-            except httpx.ReadTimeout:
-                print("[kalshi_client] read timeout, retyring")
-                await asyncio.sleep(1.25)
-                continue
+    def build_url(self, cursor: str | None, start, end) -> str:
+        params = {
+            "status": "open",
+            "mve_filter": "exclude",
+            "min_close_ts": int(start.timestamp()),
+            "max_close_ts": int(end.timestamp()),
+            "limit": PAGE_SIZE,
+        }
+        if cursor:
+            params["cursor"] = cursor
+        return f"{KALSHI_URL}?{urlencode(params)}"
 
-            if response.status_code == 429:
-                count_429 += 1
-                print(f"[kalshi_client] 429 rate limited (count={count_429}), sleeping")
-                await asyncio.sleep(1.25)
-                continue
+    async def list_all_markets(self) -> list[Market]:
+        self.complete = True
+        self.skipped = 0
+        status = {"complete": True}
+        markets: dict[str, Market] = {}
+        start, end = window()
+        client = self._injected_client or httpx.AsyncClient(timeout=20)
+        begun = utc_now()
 
-            data = response.json()
-            raw_count = len(data.get('markets', []))
-            kept_before = len(markets)
+        try:
+            async for data in iter_pages(
+                client,
+                lambda cursor: self.build_url(cursor, start, end),
+                lambda data: data.get("cursor"),
+                label="kalshi_client",
+                status=status,
+            ):
+                for raw in data.get("markets") or []:
+                    try:
+                        market = self.kalshi_to_market(raw, start, end)
+                    except (KeyError, TypeError, ValueError, AttributeError) as e:
+                        self.skipped += 1
+                        log(LogLevel.HIGH, f"[kalshi_client] skipping malformed market: {type(e).__name__}: {e}")
+                        continue
+                    if market:
+                        markets[market.market_id] = market
+        finally:
+            if self._injected_client is None:
+                await client.aclose()
 
-            for m in data['markets']:
-                parsed = self.kalshi_to_market(m)
-                if parsed:
-                    markets.append(parsed)
-
-            cursor = data.get('cursor')
-
-            # print(
-            #     f"[kalshi_client] page {page} | raw={raw_count} "
-            #     f"kept={len(markets) - kept_before} cumulative={len(markets)} "
-            #     f"next_cursor={cursor!r}"
-            # )
-
-            if cursor and cursor in seen_cursors:
-                print(
-                    f"[kalshi_client] WARNING: cursor {cursor!r} seen before "
-                    f"on page {page} - pagination may be stuck in a loop"
-                )
-            seen_cursors.add(cursor)
-
-            if not cursor:
-                break
-
-        print(
-            f"[kalshi_client] done: {len(markets)} markets kept across "
-            f"{page} pages in {int(time.time()) - begin}s (429s={count_429})"
+        self.complete = status["complete"]
+        log(
+            LogLevel.LOW,
+            f"[kalshi_client] done: {len(markets)} markets kept "
+            f"({self.skipped} malformed skipped) in {(utc_now() - begun).seconds}s"
+            + ("" if self.complete else "  ** PARTIAL: fetching stopped early **"),
         )
+        return list(markets.values())
 
-        return markets # , count_429, float(time.time()) - begin
-    
-    async def market_by_id(self, market_id: str):
-        pass
-    
-    async def _connect(self):
-        pass
-    
-    async def _disconnect(self):
-        pass
-    
-    def kalshi_to_market(self, d):
-        if d.get('mve_collection_ticker'): return None
-        if d.get('primary_participant_key'): return None
-        if float(d.get('volume_24h_fp', '0')) < VOLUME_THRESHOLD: return None
+    def kalshi_to_market(self, d: dict, start=None, end=None) -> Market | None:
+        if d.get("mve_collection_ticker"):
+            return None
+        if d.get("primary_participant_key"):
+            return None
+        if to_float(d.get("volume_24h_fp")) < VOLUME_THRESHOLD:
+            return None
 
-        title = d.get('title', '')
-        sub_title = d.get('yes_sub_title', '')
+        ticker = d.get("ticker")
+        title = (d.get("title") or "").strip()
+        if not ticker or not title:
+            return None
+
+        close_time = parse_iso(d.get("close_time"))
+        if close_time is None:
+            return None
+        if start is not None and not (start <= close_time <= end):
+            return None
+
+        sub_title = (d.get("yes_sub_title") or "").strip()
 
         if sub_title and sub_title.lower() not in title.lower():
             match_key = f"{title} - {sub_title}"
         else:
             match_key = title
 
+        rules = "\n".join(
+            part.strip() for part in (d.get("rules_primary"), d.get("rules_secondary")) if part and part.strip()
+        )
+
         unique_parts = []
-        for p in [title, sub_title, d.get('rules_primary', '')]:
-            if p and p not in unique_parts:
-                unique_parts.append(p)
+        for part in (title, sub_title, (d.get("rules_primary") or "").strip()):
+            if part and part not in unique_parts:
+                unique_parts.append(part)
 
         return Market(
             platform="kalshi",
-            market_id=d['ticker'],
+            market_id=ticker,
             question=" - ".join(unique_parts).strip(),
             match_key=match_key,
-            yes_ask=float(d.get('yes_ask_dollars', 0)),
-            yes_bid=float(d.get('yes_bid_dollars', 0)),
-            volume_24h=float(d.get('volume_24h_fp', 0)),
-            liquidity=float(d.get('liquidity_dollars', 0)),
-            close_time=datetime.fromisoformat(d['close_time'].replace('Z', '+00:00')),
-            url=f"https://kalshi.com/markets/{d['ticker']}"
+            close_time=close_time,
+            url=f"https://kalshi.com/markets/{ticker}",
+            rules=rules,
+            yes_label=sub_title,
+            outcomes=("Yes", "No"),
+            source_id=ticker,
+            outcome_index=0,
         )

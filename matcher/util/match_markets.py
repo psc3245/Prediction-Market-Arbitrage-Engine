@@ -1,27 +1,17 @@
 from dataclasses import dataclass, field
-import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from collections import Counter
-import util.constants as constants
-import httpx
 import json
+import re
+import time
+import httpx
+import util.constants as constants
+import util.text_extraction as text_extraction
+import util.verdict_cache as verdict_cache
+from util.log import log, LogLevel
+from util.market_processor import ProcessedMarket
 
 
-@dataclass
-class MarketMatch:
-    # PM Things
-    polymarket_id: str
-    polymarket_question: str
-    # Kalshi Things
-    kalshi_id: str
-    kalshi_question: str
-    
-    # High level category: 
-        # sports games (NFL, NBA, etc) 
-        # elections 
-        # award (oscar, MVP, etc)
-    category: str | None
-    
 @dataclass
 class CandidatePair:
     # PM Things
@@ -36,471 +26,89 @@ class CandidatePair:
     k_deadline: tuple[str, str]
     k_cands: list[str]
     k_rest: list[str]
-    
-class CandidatePairGenerator:
-    
-    def __init__(self, nlp):
-        self.NLP = nlp
-        self.reject_reasons = Counter()
-
-    def normalize_text(self, text: str) -> str:
-        """Normalize text for comparison."""
-        text = text.lower()
-        text = re.sub(r'[^\w\s]', ' ', text)
-        return text
-
-    def _get_nearest_qualifier(self, text: str, start: int, end: int) -> str | None:
-        """
-        Find the nearest deadline qualifier ('before', 'after', or 'by')
-        within a window around the matched date span.
-        """
-
-        window_size = 50
-
-        window_start = max(0, start - window_size)
-        window_end = min(len(text), end + window_size)
-
-        window = text[window_start:window_end]
-
-        # Position of the date within the window
-        date_start = start - window_start
-        date_end = end - window_start
-
-        matches = []
-
-        for qualifier in ("before", "after", "by"):
-            search_start = 0
-
-            while True:
-                pos = window.find(qualifier, search_start)
-
-                if pos == -1:
-                    break
-
-                # Don't consider a qualifier that occurs inside the date itself
-                if pos < date_start:
-                    distance = date_start - pos
-                elif pos >= date_end:
-                    distance = pos - date_end
-                else:
-                    search_start = pos + 1
-                    continue
-
-                matches.append((distance, qualifier))
-                search_start = pos + 1
-
-        if not matches:
-            return None
-
-        # Smallest distance = closest qualifier to the date
-        return min(matches, key=lambda x: x[0])[1]
-
-    def get_deadline(self, question: str) -> str:
-
-        text_lower = self.normalize_text(question)
-        tokens = text_lower.split()
-
-        raw_tokens = []
-
-        before_or_after = None
-        month = None
-        day = None
-        year = None
-
-        # ---------------------------------------------------------
-        # Find the first month mentioned in the actual sentence
-        # ---------------------------------------------------------
-        found_month = None
-        first_pos = len(text_lower)
-
-        for month_name in sorted(
-            constants.MONTHS.keys(),
-            key=len,
-            reverse=True
-        ):
-            match = re.search(rf"\b{month_name}\b", text_lower)
-
-            if match and match.start() < first_pos:
-                first_pos = match.start()
-                found_month = month_name
-
-        # ---------------------------------------------------------
-        # Month + optional day + optional year
-        # Example:
-        #   November
-        #   November 15
-        #   November 15, 2026
-        #   November 2026
-        # ---------------------------------------------------------
-        if found_month:
-
-            month = constants.MONTHS[found_month]
-            raw_tokens.append(found_month)
-
-            pattern = (
-                rf'\b{found_month}\.?,?\s*'
-                rf'(\d{{1,2}})?'
-                rf'(?:st|nd|rd|th)?'
-                rf'(?:,?\s*(\d{{4}}))?\b'
-            )
-
-            d = re.search(pattern, text_lower)
-
-            if d:
-
-                # Day
-                if d.group(1):
-                    day = d.group(1).zfill(2)
-                    raw_tokens.append(d.group(1))
-
-                # Year
-                if d.group(2):
-                    year = d.group(2)
-                    raw_tokens.append(d.group(2))
-
-                # -------------------------------------------------
-                # Determine qualifier based on proximity to THIS
-                # specific date match.
-                # -------------------------------------------------
-                before_or_after = self._get_nearest_qualifier(
-                    text_lower,
-                    d.start(),
-                    d.end()
-                )
-
-        # ---------------------------------------------------------
-        # Handle "Monday of November", "Friday of December", etc.
-        # ---------------------------------------------------------
-        if day is None:
-
-            day_regex = "|".join(
-                sorted(
-                    [
-                        d.replace("-", "[- ]")
-                        for d in constants.DAYS.keys()
-                    ],
-                    key=len,
-                    reverse=True
-                )
-            )
-
-            for month_name in sorted(
-                constants.MONTHS.keys(),
-                key=len,
-                reverse=True
-            ):
-
-                pattern = rf'\b({day_regex})\s+of\s+{month_name}\b'
-
-                m = re.search(pattern, text_lower)
-
-                if m:
-
-                    month = constants.MONTHS[month_name]
-                    raw_tokens.append(month_name)
-
-                    day = constants.DAYS[m.group(1)]
-                    raw_tokens.append(m.group(1))
-
-                    # Determine qualifier nearest to this date expression
-                    before_or_after = self._get_nearest_qualifier(
-                        text_lower,
-                        m.start(),
-                        m.end()
-                    )
-
-                    break
-
-        # ---------------------------------------------------------
-        # Handle standalone day names
-        # Example: "by Friday"
-        # ---------------------------------------------------------
-        if day is None:
-
-            for d in sorted(
-                constants.DAYS.keys(),
-                key=len,
-                reverse=True
-            ):
-
-                if d in tokens:
-
-                    day = constants.DAYS[d]
-                    raw_tokens.append(d)
-
-                    # Find the actual occurrence in the text so we can
-                    # determine the nearest qualifier.
-                    match = re.search(
-                        rf'\b{re.escape(d)}\b',
-                        text_lower
-                    )
-
-                    if match:
-                        before_or_after = self._get_nearest_qualifier(
-                            text_lower,
-                            match.start(),
-                            match.end()
-                        )
-
-                    break
-
-        # ---------------------------------------------------------
-        # Special cases
-        # ---------------------------------------------------------
-        if "this month" in text_lower:
-
-            today = date.today()
-
-            wrapped_year = today.year + (
-                1 if today.month == 12 else 0
-            )
-
-            month = str(today.month % 12 + 1).zfill(2)
-            year = str(wrapped_year)
-
-            raw_tokens.append("this month")
-
-        if "this year" in text_lower:
-
-            year = str(date.today().year)
-            raw_tokens.append("this year")
-
-        # ---------------------------------------------------------
-        # Explicit year
-        # ---------------------------------------------------------
-        for token in tokens:
-
-            if token in constants.YEARS:
-
-                year = token
-                raw_tokens.append(token)
-
-                break
-
-        # ---------------------------------------------------------
-        # No date information
-        # ---------------------------------------------------------
-        if year is None and month is None and day is None:
-            return None
-
-        # ---------------------------------------------------------
-        # Month without day -> first day of month
-        # ---------------------------------------------------------
-        if day is None and month is not None:
-            day = "01"
-
-        # ---------------------------------------------------------
-        # Month without year -> current year
-        # ---------------------------------------------------------
-        if month is not None and year is None:
-            year = str(date.today().year)
-
-        # ---------------------------------------------------------
-        # Year only -> December 31
-        # ---------------------------------------------------------
-        if month is None and day is None and year is not None:
-
-            before_or_after = "by"
-            month = "12"
-            day = "31"
-
-        # ---------------------------------------------------------
-        # Normalize one-digit days
-        # ---------------------------------------------------------
-        if day is not None and len(str(day)) == 1:
-            day = "0" + str(day)
-
-        # ---------------------------------------------------------
-        # Day without month/year isn't enough
-        # ---------------------------------------------------------
-        if day is not None and month is None and year is None:
-            return None
-
-        # ---------------------------------------------------------
-        # Day + year but no month -> assume current month
-        # ---------------------------------------------------------
-        if day is not None and month is None and year is not None:
-            month = str(date.today().month).zfill(2)
-
-        return (
-            before_or_after,
-            f"{month}-{day}-{year}",
-            raw_tokens
-        )
- 
-    def get_candidates(self, question):
-        SENTENCE_OPENERS = ["will", "what", "who", "how", "does", ]
-        
-        tokens = question.split()
-        if tokens[0].lower() in SENTENCE_OPENERS:
-            tokens = tokens[1:]
-            
-        stripped = ' '.join(tokens)
-        
-        doc = self.NLP(stripped)
-        
-        ents = []
-        
-        for e in doc.ents:
-            if e.label_ in constants.UNWANTED_ENT_LABELS:
-                continue
-            candidate = e.text.strip()
-            if len(self.normalize_text(candidate).strip()) < constants.MIN_ENTITY_LENGTH:
-                continue
-            ents.append(candidate)
-
-        
-        return ents
-
-    def get_whats_left(self, question):
-        deadline = self.get_deadline(question)
-        candidates = self.get_candidates(question)
-        
-        tokens = self.normalize_text(question).split()
-
-        filtered = []
-
-        entity_words = set()
-        for entity in candidates:
-            entity_words.update(self.normalize_text(entity).split())
-
-        deadline_words = set()
-        if deadline is not None:
-            _, _, raw_tokens = deadline
-            for token in raw_tokens:
-                if isinstance(token, re.Match):
-                    deadline_words.update(self.normalize_text(token.group(0)).split())
-                else:
-                    deadline_words.update(self.normalize_text(str(token)).split())
-                    
-        # print(f"  candidates: {candidates}")
-        # print(f"  entity_words: {entity_words}") 
-
-        for token in tokens:
-            if token in constants.DAYS:
-                continue
-            elif token in {"before", "after", "by"}:
-                continue
-            elif token in constants.YEARS:
-                continue
-            elif token in constants.MONTHS:
-                continue
-            elif token in entity_words:
-                continue
-            elif token in deadline_words:
-                continue
-            elif token in constants.NOISE_WORDS:
-                continue
-
-            filtered.append(token)
-
-        return filtered
-
-    def deadlines_match(self, before_or_after1, d1, before_or_after2, d2):
+    # Only used for reporting, never for matching decisions.
+    pm_close_time: datetime | None = None
+    k_close_time: datetime | None = None
+    same_matchup: bool = False
+    # Full published information, used by the second verification stage.
+    pm_rules: str = ""
+    k_rules: str = ""
+    pm_yes_label: str = ""
+    k_yes_label: str = ""
+    pm_outcomes: tuple[str, ...] = ()
+    k_outcomes: tuple[str, ...] = ()
+    # The platforms' own ids, and which Polymarket outcome YES refers to.
+    pm_source_id: str = ""
+    k_source_id: str = ""
+    pm_outcome_index: int = 0
+    # Why each LLM stage approved the pair (audit trail).
+    stage1_reason: str | None = None
+    stage2_reasons: list[str] = field(default_factory=list)
+    # Fine print that differs between the two markets but does not make them different bets.
+    stage2_risks: list[str] = field(default_factory=list)
+
+
+def deadlines_match(before_or_after1, d1, before_or_after2, d2) -> bool:
+    try:
         m1, day1, y1 = map(int, d1.split("-"))
         date1 = date(year=y1, month=m1, day=day1)
 
         m2, day2, y2 = map(int, d2.split("-"))
         date2 = date(year=y2, month=m2, day=day2)
-
-        q1 = "before" if before_or_after1 in {"before", "by", None} else before_or_after1
-        q2 = "before" if before_or_after2 in {"before", "by", None} else before_or_after2 
-
-        if q1 == q2:
-            return abs((date1 - date2).days) <= constants.TOLERANCE_DAYS
-
-        if q1 == "before" and q2 == "after":
-            return date2 < date1
-
-        if q1 == "after" and q2 == "before":
-            return date1 < date2
-
-        return False
-    
-    def has_even_negation(self, q1):
-        normalized = self.normalize_text(q1)
-        return sum(
-            bool(re.search(rf'\b{re.escape(w)}\b', normalized))
-            for w in constants.NEGATION_WORDS
-        ) % 2
-
-
-    def keyword_pool_overlap(self, pm_q, k_q):
-        pm_normal = self.normalize_text(pm_q)
-        k_normal = self.normalize_text(k_q)
-
-        for keyword_group in constants.KEYWORD_GROUPS:
-            pm_hit = any(re.search(rf'\b{re.escape(kw)}\b', pm_normal) for kw in keyword_group)
-            k_hit = any(re.search(rf'\b{re.escape(kw)}\b', k_normal) for kw in keyword_group)
-            if pm_hit and k_hit:
-                return True
-
+    except (ValueError, AttributeError):
         return False
 
-    def check_professional_matchup(self, question):
-        text = self.normalize_text(question)
+    # "by X" includes X and "before X" does not, so compare the day each window
+    # ends (exclusive): "before Jan 1" equals "by Dec 31" but not "before Dec 31".
+    if before_or_after1 == "by":
+        date1 += timedelta(days=1)
+    if before_or_after2 == "by":
+        date2 += timedelta(days=1)
 
-        leagues = [
-            ("NFL", constants.NFL_TEAMS),
-            ("NBA", constants.NBA_TEAMS),
-            ("MLB", constants.MLB_TEAMS),
-            ("NHL", constants.NHL_TEAMS),
-        ]
+    q1 = "before" if before_or_after1 in {"before", "by", None} else before_or_after1
+    q2 = "before" if before_or_after2 in {"before", "by", None} else before_or_after2
 
-        matches = []
+    if q1 == q2:
+        return abs((date1 - date2).days) <= constants.TOLERANCE_DAYS
 
-        for league_name, league in leagues:
-            for team, aliases in league.items():
-                matched = False
+    if q1 == "before" and q2 == "after":
+        return date2 < date1
 
-                for alias in aliases:
-                    if not re.search(rf"\b{re.escape(alias)}\b", text):
-                        continue
+    if q1 == "after" and q2 == "before":
+        return date1 < date2
 
-                    if alias in constants.AMBIGUOUS_ALIASES:
-                        if not any(
-                            other != alias and re.search(rf"\b{re.escape(other)}\b", text)
-                            for other in aliases
-                        ):
-                            continue
+    return False
 
-                    matched = True
-                    break
 
-                if matched:
-                    matches.append((league_name, team))
+def same_deadline_window(deadline1, deadline2) -> bool:
+    """True when two parsed title deadlines end on exactly the same day (not merely overlap)."""
+    if not deadline1 or not deadline2 or not deadline1[1] or not deadline2[1]:
+        return False
 
-        seen = set()
-        deduped = []
-        for league, team in matches:
-            if team not in seen:
-                deduped.append((league, team))
-                seen.add(team)
+    q1, q2 = deadline1[0], deadline2[0]
+    same_kind = (q1 == q2 == "after") or (q1 in ("by", "before", None) and q2 in ("by", "before", None))
 
-        if not deduped:
-            return []
+    return same_kind and deadlines_match(q1, deadline1[1], q2, deadline2[1])
 
-        if len(deduped) == 1:
-            return [deduped[0][1]]
 
-        if len(deduped) == 2:
-            if deduped[0][0] != deduped[1][0]:
-                return []
-            return [deduped[0][1], deduped[1][1]]
+class CandidatePairGenerator:
 
-        leagues_found = {league for league, _ in deduped}
-        if len(leagues_found) != 1:
-            return []
+    def __init__(self, nlp):
+        self.NLP = nlp
+        self.reject_reasons = Counter()
 
-        return list(team for _, team in deduped)
-        
-    def create_candidate_pair(self, pm_id, pm_q, k_id, k_q):
-        pm_result = self.get_deadline(pm_q)
-        k_result = self.get_deadline(k_q)
+    def deadlines_match(self, before_or_after1, d1, before_or_after2, d2):
+        return deadlines_match(before_or_after1, d1, before_or_after2, d2)
 
-        pm_b_or_a, pm_deadline = (pm_result[0], pm_result[1]) if pm_result else (None, None)
-        k_b_or_a, k_deadline = (k_result[0], k_result[1]) if k_result else (None, None)
-        
+    def evaluate(self, pm: ProcessedMarket, k: ProcessedMarket):
+        """Cheap deterministic checks on two preprocessed markets.
+
+        Returns a CandidatePair when the pair should go to the LLM, else None
+        (recording the reason in self.reject_reasons).
+        """
+        pm_b_or_a, pm_deadline = (pm.deadline[0], pm.deadline[1]) if pm.deadline else (None, None)
+        k_b_or_a, k_deadline = (k.deadline[0], k.deadline[1]) if k.deadline else (None, None)
+
         if pm_deadline is None and k_deadline is None:
             pass
 
@@ -512,14 +120,19 @@ class CandidatePairGenerator:
             self.reject_reasons["deadline_mismatch"] += 1
             return None
 
-        pm_neg = self.has_even_negation(pm_q)
-        k_neg = self.has_even_negation(k_q)
-        if pm_neg != k_neg:
+        if pm.negation != k.negation:
             self.reject_reasons["negation_mismatch"] += 1
             return None
 
-        pm_teams = self.check_professional_matchup(pm_q)
-        k_teams = self.check_professional_matchup(k_q)
+        numeric_reason = text_extraction.compare_numeric_thresholds(
+            pm.numeric_thresholds, k.numeric_thresholds
+        )
+        if numeric_reason:
+            self.reject_reasons[numeric_reason] += 1
+            return None
+
+        pm_teams = pm.professional_matchup
+        k_teams = k.professional_matchup
 
         if pm_teams or k_teams:
             if not pm_teams or not k_teams:
@@ -530,51 +143,181 @@ class CandidatePairGenerator:
                 self.reject_reasons["team_mismatch"] += 1
                 return None
 
-        pm_cands = self.get_candidates(pm_q)
-        k_cands = self.get_candidates(k_q)
-        
-        pm_words = {
-            w
-            for c in pm_cands
-            for w in self.normalize_text(c).split()
-            if w not in constants.NOISE_WORDS
-            and len(w) >= 2
-        }
-        k_words = {
-            w for c in k_cands 
-            for w in self.normalize_text(c).split()
-            if w not in constants.NOISE_WORDS
-            and len(w) >= 2
-        }
-        has_overlap = pm_words.intersection(k_words)
-        enough_overlap = len(has_overlap) >= 2
-        if enough_overlap and len(has_overlap) >= 2:
-            # print(f"{pm_words} and {k_words}")
-            ws = []
-            for w in pm_words:
-                if w in k_words:
-                    ws.append(w)
-            # print(f"words: {ws}")
-        
-        keyword_overlap = self.keyword_pool_overlap(pm_q, k_q)
-        
-        pm_rest = self.get_whats_left(pm_q)
-        k_rest = self.get_whats_left(k_q)
-        
-        if enough_overlap or keyword_overlap:
-            self.reject_reasons["accepted"] += 1
-            return CandidatePair(polymarket_id=pm_id, polymarket_question=pm_q, pm_deadline=(pm_b_or_a, pm_deadline), pm_cands=pm_cands, pm_rest=pm_rest,
-                                kalshi_id=k_id, kalshi_question=k_q, k_deadline=(k_b_or_a, k_deadline), k_cands=k_cands, k_rest=k_rest)
-        else:
+        same_matchup = bool(pm_teams) and pm_teams == k_teams
+
+        shared_words = pm.entity_words & k.entity_words
+        shared_groups = pm.keyword_group_ids & k.keyword_group_ids
+
+        enough_overlap = len(shared_words) >= 2
+        strong_keyword_overlap = bool(shared_groups - constants.WEAK_KEYWORD_GROUP_IDS)
+        weak_keyword_overlap = bool(shared_groups) and len(shared_words) >= 1
+
+        # Both markets say YES means the same named option ("Barnsley") and they
+        # share a distinctive word: one name is enough, e.g. "Barnsley wins"
+        # against "Barnsley vs. Wolves - Barnsley".
+        pm_label = text_extraction.normalize_text(pm.market.yes_label)
+        k_label = text_extraction.normalize_text(k.market.yes_label)
+        same_option = bool(pm_label) and pm_label == k_label and len(shared_words) >= 1
+
+        if not (enough_overlap or strong_keyword_overlap or weak_keyword_overlap or same_matchup or same_option):
             self.reject_reasons["no_entity_or_keyword_overlap"] += 1
             return None
-        
-        
+
+        self.reject_reasons["accepted"] += 1
+        return CandidatePair(
+            polymarket_id=pm.market.market_id,
+            polymarket_question=pm.market.match_key,
+            pm_deadline=(pm_b_or_a, pm_deadline),
+            pm_cands=pm.cands,
+            pm_rest=pm.rest,
+            kalshi_id=k.market.market_id,
+            kalshi_question=k.market.match_key,
+            k_deadline=(k_b_or_a, k_deadline),
+            k_cands=k.cands,
+            k_rest=k.rest,
+            pm_close_time=pm.market.close_time,
+            k_close_time=k.market.close_time,
+            same_matchup=same_matchup,
+            pm_rules=pm.market.rules,
+            k_rules=k.market.rules,
+            pm_yes_label=pm.market.yes_label,
+            k_yes_label=k.market.yes_label,
+            pm_outcomes=pm.market.outcomes,
+            k_outcomes=k.market.outcomes,
+            pm_source_id=pm.market.source_id or pm.market.market_id,
+            k_source_id=k.market.source_id or k.market.market_id,
+            pm_outcome_index=pm.market.outcome_index,
+        )
+
+
+OLLAMA_URL = "http://localhost:11434/api/generate"
+OLLAMA_MODEL = "qwen2.5:14b"
+OLLAMA_ATTEMPTS = 3
+OLLAMA_RETRY_DELAY = 2.0
+# Only the start of each rules text is shown: the core condition comes first, and the long
+# tail of tie-break / source boilerplate is where the model starts inventing differences.
+RULES_CHAR_LIMIT = 1500
+
+
+def _sleep(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+VERIFIER_SYSTEM_PROMPT = """
+You are verifying whether two prediction market questions describe the exact same real-world resolution condition, for cross-platform arbitrage matching.
+
+    CONTEXT — already verified deterministically before this pair reached you, so do NOT re-check these:
+    - Deadlines have already been confirmed compatible (or both are open-ended with no stated deadline).
+    - If both mention specific sports teams, those teams have already been confirmed to match.
+    - Negation/antonym phrasing has already been checked — these two questions are not opposites.
+
+    Two markets are a MATCH only if they would resolve YES/NO identically under every realistic outcome. Notable domain-knowledge cases:
+    - "Golden Boot" / "top goalscorer" are the same objective stat-based outcome — IS a match.
+    - "Golden Ball" / "MVP" / "Player of the Tournament" are subjectively voted — NOT interchangeable with objective stat outcomes (goals scored, leading scorer), even for the same person.
+    - "Golden Ball" / "MVP", "Michael Jordan Trophy" / "MVP"  - these resolve to the same outcome. Referring to winning an award by the name of the trophy representing it IS the same as winning the award title.
+    - "Lead the tournament in X" and "score N+ X" are NEVER a match, regardless of whether N seems high enough to plausibly guarantee the lead. Leading is a relative comparison against whoever else is in the tournament; a specific numeric threshold is an absolute count. Do not reason about whether N is "probably enough" to lead — always treat these as different conditions.
+    - "Silver Boot" means second-highest scorer specifically, not "top" — do not confuse with Golden Boot/top scorer.
+    - Rate-related phrasing ("Fed cuts rates" / "FOMC lowers rates" / "rate cut") describing the same underlying decision IS a match regardless of which institution name is used.
+    - "YES means" tells you which side or option a YES position wins on. If one market's YES is a specific team, player or option, the other market's YES must be that same one: "Lakers win" and "Celtics win" are NOT a match even in the same game, and "Over 5.5" and "Under 5.5" are NOT a match.
+    - Words that change the question are NOT interchangeable with their absence: relative or ranking words ("next", "first", "last", "any", "all", "most", "best") make a different bet. "Trump out before 2027" and "Trump is the NEXT leader out before 2027" are NOT a match.
+    - Something being ANNOUNCED is not the same as it HAPPENING: "announces departure" and "leaves office" are NOT a match, and neither are "announces" and "releases".
+    - An exact value is not a range or bucket: "exactly 25 bps" and "1-25 bps" are NOT a match, and neither are "top 5" and "top 10".
+    - A specific category, leaderboard, edition, league or season must be the same on both sides: "Math Arena score" vs an overall arena score, men's vs women's, or one season vs another are NOT a match.
+
+    YOUR ONLY JOB: decide whether the actual resolution CONDITION is the same event, using real-world domain knowledge where needed (e.g. knowing which sports awards are objectively stat-based vs. subjectively voted).
+
+"""
+
+
+RULES_SYSTEM_PROMPT = """
+You decide whether two prediction markets on different platforms are the SAME bet: in every realistic real-world outcome, YES wins on market A exactly when YES wins on market B. A wrong match is costly, but so is rejecting a true match just because two platforms word the same thing differently, so judge the substance, not the wording.
+
+DIFFERENT BET (these make same_resolution false) - the real-world event or the YES condition is not the same:
+1. Subject: a different person, team, asset, office, location or event.
+2. Condition and numbers: a different measure or threshold. "At least N" and "more than N" differ. "Above" and "below" are opposite. "Closing price" and "touches at any time" differ. "Exactly 25" is not "1 to 25". "Top 5" is not "top 10".
+3. Scope and category: a different leaderboard, category, edition, league, gender, season, region ("global" versus "US") or list.
+4. Qualifiers that change the question: relative or ranking words ("next", "first", "last", "any", "all", "most", "best") make a different bet, and something being ANNOUNCED differs from it HAPPENING ("announces departure" versus "leaves office").
+5. Side: YES on A must pay out exactly when YES on B pays out, not for the opposite team or option.
+6. Timing: a different event date or window. Each market may show a "deadline from the title" line computed with exact calendar rules; two markets with the same "last day included" have the same deadline whatever the wording ("before January 1, 2027" equals "by December 31, 2026"). Flag timing only if those lines differ or the rules define different event dates.
+
+NOT a different bet (never reject for these; if you notice one, list it as kind "risk"): different wording for the same thing; which authority or data source is named; tie-break, cancellation, postponement or refund rules; the exact hour or time zone of a deadline; platform fine print; a point on which one market is simply silent.
+
+How to answer:
+- First write one precise sentence per market saying exactly when YES wins (a_yes_when, b_yes_when), keeping every specific. Then compare the two sentences.
+- NEVER invent a difference. Report a difference only if both markets' own text shows it. If one market's text says nothing about a point, that is not a difference.
+- Each entry of "differences" is {"kind": ..., "detail": ...}. The kind is one of "timing" (dates or windows only), "subject", "threshold", "category", "yes_alignment", "risk" or "other". An empty list means the markets are the same bet.
+- Set "same_resolution" to true when none of the DIFFERENT BET items 1-6 applies. If a market's rules are missing, judge from its title and say so in "reason".
+"""
+
+
+# Differences that are fine print, not a different bet: kept as notes, never a reason to reject.
+RISK_KINDS = {"risk", "source", "resolution"}
+
+_MONTH = (
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|"
+    r"sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+)
+
+# "Market A does not specify X while Market B does": one market staying silent is not a
+# difference in the bet. ("does not REQUIRE X" is a real difference and is not matched.)
+_SILENCE = re.compile(
+    r"\b(?:does not|doesn't|did not|do not|don't)\s+(?:explicitly\s+)?(?:specify|mention|state|say|define|address)\b"
+    r"|\bnot\s+(?:specified|mentioned|stated|defined|addressed)\b|\bno mention\b|\bsilent\b"
+    r"|\bspecificity\b|\b(?:more|less) specific\b",
+    re.IGNORECASE,
+)
+
+# Silence about a SUBJECT detail (the opponent's name, the artist) is wording. Silence about a
+# category, number or side ("A does not specify a category, B says Math") can be a real difference.
+SILENCE_KINDS = {"subject", "other"}
+
+# Cancellation / tie / postponement / multiple-winner handling: fine print on both platforms.
+_FINE_PRINT = re.compile(
+    r"\b(?:cancel\w*|postpone\w*|rescheduled?|forfeit\w*|walkover|refund\w*|void\w*|50-?50|"
+    r"ties?|tied|tie[- ]?break\w*|multiple winners|no winner|no contest|resolution sources?|data sources?|"
+    r"resolution deadline|resolution date)\b",
+    re.IGNORECASE,
+)
+
+# Words showing a complaint is about the bet itself, so fine-print handling must not swallow it.
+_REAL_DIFFERENCE = re.compile(
+    r"\b(?:announce\w*|any period|verifiable|restriction\w*|global|exactly|at least|at most|more than|less than|"
+    r"top \d+|category|leaderboard|opponent|different (?:person|team|player|asset))\b",
+    re.IGNORECASE,
+)
+
+# A complaint about nothing but dates ("before Oct 16" vs "by Oct 15").
+_DATE_LIKE = re.compile(
+    rf"\b{_MONTH}\.?\s+\d{{1,2}}\b|\b\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?{_MONTH}\b|\bdeadlines?\b|\btime zones?\b|\b11:59\b",
+    re.IGNORECASE,
+)
+
+# Words that mean the complaint is about more than the date, so it must not be set aside.
+_NOT_JUST_DATES = re.compile(
+    r"\b(?:announce\w*|resign\w*|depart\w*|any period|verifiable|restriction\w*|global|exactly|at least|at most|"
+    r"more than|less than|top \d+|category|tie[- ]?break\w*)\b",
+    re.IGNORECASE,
+)
+
+_USE_SHARED_CACHE = object()
+
+
 class LLM_Verifier:
 
-    def __init__(self):
+    def __init__(self, cache=_USE_SHARED_CACHE):
         self.call_outcomes = Counter()
-    
+        self.last_reason: str | None = None
+        # Persistent verdict store (None = off). By default the shared one that
+        # main.py / run_sample.py switch on; tests leave it off.
+        self.cache = verdict_cache.ACTIVE if cache is _USE_SHARED_CACHE else cache
+        self.cache_hits = Counter()  # "stage1" / "stage2" answers served without calling Ollama
+
+    def _stage1_key(self, pair: CandidatePair) -> str:
+        return verdict_cache.make_key("stage1", self.build_request_payload(pair))
+
+    def has_cached_stage1(self, pair: CandidatePair) -> bool:
+        return self.cache is not None and self.cache.get(self._stage1_key(pair)) is not None
+
     def build_pair_verification_prompt(self, pair: CandidatePair) -> str:
         pm_deadline_str = (
             f"{pair.pm_deadline[0]} {pair.pm_deadline[1]}"
@@ -588,384 +331,361 @@ class LLM_Verifier:
         pm_rest_str = " ".join(pair.pm_rest) if pair.pm_rest else "(nothing left after extraction)"
         k_rest_str = " ".join(pair.k_rest) if pair.k_rest else "(nothing left after extraction)"
 
-        return f"""You are verifying whether two prediction market questions describe the exact same real-world resolution condition, for cross-platform arbitrage matching.
-
-    CONTEXT — already verified deterministically before this pair reached you, so do NOT re-check these:
-    - Deadlines have already been confirmed compatible (or both are open-ended with no stated deadline).
-    - If both mention specific sports teams, those teams have already been confirmed to match.
-    - Negation/antonym phrasing has already been checked — these two questions are not opposites.
-
-    YOUR ONLY JOB: decide whether the actual resolution CONDITION is the same event, using real-world domain knowledge where needed (e.g. knowing which sports awards are objectively stat-based vs. subjectively voted).
-
+        return f"""
     PAIR TO EVALUATE:
 
     Polymarket question: "{pair.polymarket_question}"
+    YES means: {pair.pm_yes_label or "the question as written"}
     extracted deadline: {pm_deadline_str}
     extracted entities: {pair.pm_cands}
     leftover condition text: "{pm_rest_str}"
 
     Kalshi question: "{pair.kalshi_question}"
+    YES means: {pair.k_yes_label or "the question as written"}
     extracted deadline: {k_deadline_str}
     extracted entities: {pair.k_cands}
     leftover condition text: "{k_rest_str}"
 
     The "leftover condition text" is what remains after entities and dates were stripped out — it's noisy and may include stray filler words, but it isolates the part of each question describing WHAT must happen, which is the part you're judging. Use the full original questions as ground truth if the leftover text seems incomplete or unclear.
 
-    Two markets are a MATCH only if they would resolve YES/NO identically under every realistic outcome. Notable domain-knowledge cases:
-    - "Golden Boot" / "top goalscorer" are the same objective stat-based outcome — IS a match.
-    - "Golden Ball" / "MVP" / "Player of the Tournament" are subjectively voted — NOT interchangeable with objective stat outcomes (goals scored, leading scorer), even for the same person.
-    - "Golden Ball" / "MVP", "Michael Jordan Trophy" / "MVP"  - these resolve to the same outcome. Referring to winning an award by the name of the trophy representing it IS the same as winning the award title.
-    - "Lead the tournament in X" and "score N+ X" are NEVER a match, regardless of whether N seems high enough to plausibly guarantee the lead. Leading is a relative comparison against whoever else is in the tournament; a specific numeric threshold is an absolute count. Do not reason about whether N is "probably enough" to lead — always treat these as different conditions.
-    - "Silver Boot" means second-highest scorer specifically, not "top" — do not confuse with Golden Boot/top scorer.
-    - Rate-related phrasing ("Fed cuts rates" / "FOMC lowers rates" / "rate cut") describing the same underlying decision IS a match regardless of which institution name is used.
-
     Return ONLY valid JSON, no preamble, no markdown fences:
     {{"match": true or false, "reason": "one sentence, state the specific rule or domain fact that determined this, not just a restatement of the two questions"}}"""
-    
-    def llm_check_pair(self, pair):
-        prompt = self.build_pair_verification_prompt(pair)
 
-        print(
+    def build_request_payload(self, pair: CandidatePair) -> dict:
+        return {
+            "model": OLLAMA_MODEL,
+            "system": VERIFIER_SYSTEM_PROMPT,
+            "prompt": self.build_pair_verification_prompt(pair),
+            "format": "json",
+            "stream": False,
+            "options": {"num_ctx": 4096, "temperature": 0.0},
+        }
+
+    def _post(self, payload: dict, timeout: float) -> str | None:
+        """Send a request to Ollama, retrying transient failures. Reply text or None."""
+        last_error = None
+
+        for attempt in range(1, OLLAMA_ATTEMPTS + 1):
+            try:
+                response = httpx.post(OLLAMA_URL, json=payload, timeout=timeout)
+                response.raise_for_status()
+                return response.json()["response"].strip()
+            except (httpx.HTTPError, KeyError, TypeError, ValueError) as e:
+                last_error = e
+                if attempt < OLLAMA_ATTEMPTS:
+                    _sleep(OLLAMA_RETRY_DELAY * attempt)
+
+        log(
+            LogLevel.LOW,
+            f"  [ollama] request failure after {OLLAMA_ATTEMPTS} attempts: "
+            f"{type(last_error).__name__}: {last_error}",
+        )
+        return None
+
+    @staticmethod
+    def _parse_json_object(text: str) -> dict | None:
+        try:
+            data = json.loads(text[text.index("{"):text.rindex("}") + 1])
+        except (ValueError, json.JSONDecodeError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    # ------------------------------------------------------------------
+    # Stage 1: titles only, one pair at a time
+    # ------------------------------------------------------------------
+    def llm_check_pair(self, pair) -> bool | None:
+        """True / False verdict from the model, or None when there is no usable verdict.
+
+        Only a real JSON boolean counts; anything else (missing key, "true" as a
+        string, 1, null) is treated as no verdict so it can never confirm a match.
+        The model's reason is kept in self.last_reason.
+        """
+        self.last_reason = None
+
+        key = self._stage1_key(pair) if self.cache is not None else None
+        if key is not None:
+            hit = self.cache.get(key)
+            if hit is not None:
+                self.cache_hits["stage1"] += 1
+                self.last_reason = hit["reasons"][0] if hit["reasons"] else None
+                log(LogLevel.HIGH, f"  [llm_check_pair] cached verdict={hit['verdict']} kalshi={pair.kalshi_id} pm={pair.polymarket_id}")
+                return hit["verdict"]
+
+        log(
+            LogLevel.HIGH,
             f"  [llm_check_pair] calling ollama for "
-            f"kalshi={pair.kalshi_id} pm={pair.polymarket_id}"
+            f"kalshi={pair.kalshi_id} pm={pair.polymarket_id}",
         )
 
-        try:
-            response = httpx.post(
-                "http://localhost:11434/api/generate",
-                json={"model": "qwen2.5:14b", "prompt": prompt, "stream": False, "options": {"num_ctx": 4096}},
-                timeout=120
-            )
-            response.raise_for_status()
-        except httpx.HTTPError as e:
-            print(f"  [llm_check_pair] [request failure] {type(e).__name__}: {e}")
+        text = self._post(self.build_request_payload(pair), timeout=120)
+        if text is None:
             self.call_outcomes["request_failure"] += 1
             return None
 
-        text = response.json()["response"].strip()
-        # print(text)
-        try:
-            start = text.index("{")
-            end = text.rindex("}") + 1
-            data = json.loads(text[start:end])
-        except (ValueError, json.JSONDecodeError):
-            print(f"  [parse failure] raw response: {text}")
+        data = self._parse_json_object(text)
+        if data is None:
+            log(LogLevel.LOW, f"  [llm_check_pair] parse failure, raw response: {text}")
             self.call_outcomes["parse_failure"] += 1
             return None
 
         match = data.get("match")
-        print(f"  [llm_check_pair] verdict={match} reason={data.get('reason')!r}")
+
+        if not isinstance(match, bool):
+            log(LogLevel.LOW, f"  [llm_check_pair] invalid verdict {match!r}, raw response: {text}")
+            self.call_outcomes["match_invalid"] += 1
+            return None
+
+        reason = data.get("reason")
+        self.last_reason = reason if isinstance(reason, str) else None
+
+        log(LogLevel.HIGH, f"  [llm_check_pair] verdict={match} reason={self.last_reason!r}")
         self.call_outcomes[f"match_{match}"] += 1
 
+        if key is not None:
+            self.cache.put(
+                key, stage=1, kalshi_id=pair.kalshi_id, polymarket_id=pair.polymarket_id,
+                verdict=match, reasons=[self.last_reason] if self.last_reason else [],
+                details={"kalshi_question": pair.kalshi_question, "polymarket_question": pair.polymarket_question},
+            )
+
         return match
-    
-    def build_batch_verification_prompt(self, pairs: list[CandidatePair]) -> str:
-        ret = """You are identifying pairs of prediction markets that describe the exact same real-world resolution condition, for cross-platform arbitrage matching.
 
-    CONTEXT — already verified deterministically before this pair reached you, so do NOT re-check these:
-    - Deadlines have already been confirmed compatible (or both are open-ended with no stated deadline).
-    - If both mention specific sports teams, those teams have already been confirmed to match.
-    - Negation/antonym phrasing has already been checked — these two questions are not opposites.
+    # ------------------------------------------------------------------
+    # Stage 2: full resolution rules, run in both orders, both must agree
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _deadline_line(deadline) -> str:
+        """The title's deadline as a calendar fact, computed by the exact rules the
+        deterministic stage uses ("by Dec 31" and "before Jan 1" both end on Dec 31)."""
+        if not deadline or not deadline[0] or not deadline[1]:
+            return ""
+        qualifier, raw_date = deadline
+        try:
+            month, day, year = map(int, raw_date.split("-"))
+            day_value = date(year, month, day)
+        except ValueError:
+            return ""
 
-    YOUR ONLY JOB: identify a pair where the actual CONDITION for RESOLUTION is the SAME REAL WORLD EVENT, ONLY IF PRESENT, using real-world domain knowledge where needed (e.g. knowing which sports awards are objectively stat-based vs. subjectively voted).
+        if qualifier == "by":
+            return f"  deadline from the title: last day included is {day_value.isoformat()}\n"
+        if qualifier == "before":
+            return f"  deadline from the title: last day included is {(day_value - timedelta(days=1)).isoformat()}\n"
+        if qualifier == "after":
+            return f"  deadline from the title: window starts after {day_value.isoformat()}\n"
+        return ""
 
-    Market Pairs to Evaluate:
-    """
+    @classmethod
+    def _market_block(cls, letter: str, platform: str, title: str, yes_label: str,
+                      outcomes: tuple, rules: str, deadline=None) -> str:
+        # The platform's own close time is deliberately NOT shown: it is when trading
+        # stops, which lags the event by hours or days and only invites the model to
+        # flag harmless differences.
+        yes_means = yes_label or "the title as written"
+        outcome_text = " / ".join(outcomes) if outcomes else "not provided"
 
-        for i, pair in enumerate(pairs):
-            pm_deadline_str = (
-                f"{pair.pm_deadline[0]} {pair.pm_deadline[1]}"
-                if pair.pm_deadline and pair.pm_deadline[1]
-                else "none stated"
-            )
+        rules = (rules or "").strip()
+        if len(rules) > RULES_CHAR_LIMIT:
+            rules = rules[:RULES_CHAR_LIMIT] + " [...truncated]"
+        rules = rules or "(not provided)"
 
-            k_deadline_str = (
-                f"{pair.k_deadline[0]} {pair.k_deadline[1]}"
-                if pair.k_deadline and pair.k_deadline[1]
-                else "none stated"
-            )
+        return (
+            f"MARKET {letter} ({platform})\n"
+            f"  title: {title}\n"
+            f"  YES means: {yes_means}\n"
+            f"  outcomes: {outcome_text}\n"
+            f"{cls._deadline_line(deadline)}"
+            f"  resolution rules:\n{rules}\n"
+        )
 
-            pm_rest_str = (
-                " ".join(pair.pm_rest)
-                if pair.pm_rest
-                else "(nothing left after extraction)"
-            )
+    def build_rules_prompt(self, pair: CandidatePair, polymarket_first: bool) -> str:
+        pm_block = lambda letter: self._market_block(
+            letter, "Polymarket", pair.polymarket_question, pair.pm_yes_label,
+            pair.pm_outcomes, pair.pm_rules, pair.pm_deadline,
+        )
+        k_block = lambda letter: self._market_block(
+            letter, "Kalshi", pair.kalshi_question, pair.k_yes_label,
+            pair.k_outcomes, pair.k_rules, pair.k_deadline,
+        )
 
-            k_rest_str = (
-                " ".join(pair.k_rest)
-                if pair.k_rest
-                else "(nothing left after extraction)"
-            )
+        blocks = (pm_block("A"), k_block("B")) if polymarket_first else (k_block("A"), pm_block("B"))
 
-            ret += f"""
-    Pair index: {i}
+        # The keys are in the order the model writes them: it states what each market
+        # needs BEFORE it compares, which makes it notice category and number differences.
+        return (
+            "\n".join(blocks)
+            + "\nReturn ONLY valid JSON, no preamble, no markdown fences, with the keys in this order:\n"
+            '{"a_yes_when": "one sentence: exactly when YES wins on market A, naming the category, '
+            'leaderboard, numbers and dates", '
+            '"b_yes_when": "the same for market B", '
+            '"differences": [{"kind": "timing|subject|threshold|category|yes_alignment|risk|other", '
+            '"detail": "each material difference between the two sentences above"}], '
+            '"same_resolution": true or false, "yes_aligned": true or false, "reason": "one sentence"}'
+        )
 
-    Polymarket Id: "{pair.polymarket_id}"
-    Polymarket question: "{pair.polymarket_question}"
-    extracted deadline: {pm_deadline_str}
-    extracted entities: {pair.pm_cands}
-    leftover condition text: "{pm_rest_str}"
-
-    Kalshi Id: "{pair.kalshi_id}"
-    Kalshi question: "{pair.kalshi_question}"
-    extracted deadline: {k_deadline_str}
-    extracted entities: {pair.k_cands}
-    leftover condition text: "{k_rest_str}"
-
-    """
-
-        ret += """
-    The "leftover condition text" is what remains after entities and dates were stripped out — it's noisy and may include stray filler words, but it isolates the part of each question describing WHAT must happen, which is the part you're judging. Use the full original questions as ground truth if the leftover text seems incomplete or unclear.
-
-    Two markets are a MATCH only if they would resolve YES/NO identically under every realistic outcome.
-
-    Notable domain-knowledge cases:
-    - "Golden Boot" / "top goalscorer" are the same objective stat-based outcome — IS a match.
-    - "Golden Ball" / "MVP" / "Player of the Tournament" are subjectively voted — NOT interchangeable with objective stat outcomes (goals scored, leading scorer), even for the same person.
-    - "Golden Ball" / "MVP", "Michael Jordan Trophy" / "MVP" — these resolve to the same outcome. Referring to winning an award by the name of the trophy representing it IS the same as winning the award title.
-    - "Lead the tournament in X" and "score N+ X" are NEVER a match, regardless of whether N seems high enough to plausibly guarantee the lead. Leading is a relative comparison against whoever else is in the tournament; a specific numeric threshold is an absolute count. Do not reason about whether N is "probably enough" to lead — always treat these as different conditions.
-    - "Silver Boot" means second-highest scorer specifically, not "top" — do not confuse with Golden Boot/top scorer.
-    - Rate-related phrasing ("Fed cuts rates" / "FOMC lowers rates" / "rate cut") describing the same underlying decision IS a match regardless of which institution name is used.
-
-    Return ONLY valid JSON. No preamble. No markdown fences.
-
-    Return exactly one result for every pair listed above, in the same order, using its pair index:
-
-    {
-        "results": [
-            {
-                "pair_index": 0,
-                "match": true,
-                "reason": "one sentence explaining the decision"
-            }
-        ]
-    }
-
-    "match" must be a JSON boolean: true or false.
-    """
-
-        return ret
-
-
-    def llm_check_batch(self, pairs: list[CandidatePair]) -> dict[int, bool | None]:
-        """
-        Returns one entry for every input pair.
-
-        {
-            0: True,
-            1: False,
-            2: None,  # no usable verdict
+    def _rules_payload(self, pair: CandidatePair, polymarket_first: bool) -> dict:
+        return {
+            "model": OLLAMA_MODEL,
+            "system": RULES_SYSTEM_PROMPT,
+            "prompt": self.build_rules_prompt(pair, polymarket_first),
+            "format": "json",
+            "stream": False,
+            "options": {"num_ctx": 8192, "temperature": 0.0},
         }
 
-        None means the model did not provide a valid verdict for that pair.
-        """
-
-        # Give every pair a default None verdict.
-        # This guarantees the caller always gets the same shape.
-        verdicts = {i: None for i in range(len(pairs))}
-
-        if not pairs:
-            return verdicts
-
-        print(f"  [llm_check_batch] calling ollama for {len(pairs)} pairs")
-
-        prompt = self.build_batch_verification_prompt(pairs)
-
-        try:
-            response = httpx.post(
-                "http://localhost:11434/api/generate",
-                json={
-                    "model": "qwen2.5:14b",
-                    "prompt": prompt,
-                    "stream": False,
-                    "options": {
-                        "num_ctx": 4096
-                    },
-                },
-                timeout=120,
-            )
-
-            response.raise_for_status()
-
-            text = response.json()["response"].strip()
-
-        except (httpx.HTTPError, KeyError, TypeError, ValueError) as e:
-            print(
-                f"  [batch request failure] "
-                f"{len(pairs)} pairs affected: {e}"
-            )
-            self.call_outcomes["batch_request_failure"] += len(pairs)
-            return verdicts
-
-        # Find the first position at which a valid JSON object can be decoded.
-        #
-        # This is safer than:
-        #     text.index("{")
-        #     text.rindex("}")
-        #
-        # because it doesn't assume the first/last brace in the response
-        # belongs to the JSON object.
-        data = None
-        decoder = json.JSONDecoder()
-
-        for start in (i for i, char in enumerate(text) if char == "{"):
-            try:
-                candidate, _ = decoder.raw_decode(text[start:])
-            except json.JSONDecodeError:
-                continue
-
-            if isinstance(candidate, dict):
-                data = candidate
-                break
-
-        if data is None:
-            print(
-                f"  [batch parse failure] "
-                f"{len(pairs)} pairs affected; raw response: {text}"
-            )
-            return verdicts
-
-        results = data.get("results")
-
-        if not isinstance(results, list):
-            print(
-                f"  [batch validation failure] "
-                f"{len(pairs)} pairs expected; 'results' is not a list: {data}"
-            )
-            return verdicts
-
-        seen_indices = set()
-
-        for result in results:
-            # Validate the individual result rather than letting malformed
-            # entries cause KeyError/IndexError downstream.
-            if not isinstance(result, dict):
-                print(
-                    f"  [invalid batch result] expected dict, "
-                    f"got {type(result).__name__}: {result}"
-                )
-                continue
-
-            pair_index = result.get("pair_index")
-            match = result.get("match")
-            reason = result.get("reason")
-
-            if not isinstance(pair_index, int) or isinstance(pair_index, bool):
-                print(
-                    f"  [invalid batch result] invalid pair_index: "
-                    f"{pair_index!r}"
-                )
-                continue
-
-            if pair_index not in verdicts:
-                print(
-                    f"  [invalid batch result] pair_index {pair_index} "
-                    f"is outside batch range 0-{len(pairs) - 1}"
-                )
-                continue
-
-            if pair_index in seen_indices:
-                print(
-                    f"  [duplicate batch result] "
-                    f"pair_index {pair_index}"
-                )
-                continue
-
-            if not isinstance(match, bool):
-                print(
-                    f"  [invalid batch result] pair_index {pair_index} "
-                    f"has non-boolean match: {match!r}"
-                )
-                continue
-
-            if not isinstance(reason, str):
-                print(
-                    f"  [invalid batch result] pair_index {pair_index} "
-                    f"has invalid reason: {reason!r}"
-                )
-                continue
-
-            seen_indices.add(pair_index)
-            verdicts[pair_index] = match
-            self.call_outcomes[f"match_{match}"] += 1
-
-        missing = set(verdicts) - seen_indices
-
-        if missing:
-            print(
-                f"  [incomplete batch response] "
-                f"received {len(seen_indices)}/{len(pairs)} valid verdicts; "
-                f"missing indices: {sorted(missing)}"
-            )
-            self.call_outcomes["batch_missing_verdict"] += len(missing)
-
-        return verdicts
-    
-    def check_pairs_in_batches(
-    self,
-    pairs: list[CandidatePair],
-    batch_size: int = 5,
-) -> dict[int, bool | None]:
-        """
-        Evaluate all candidate pairs in batches.
-
-        The indices in the returned dictionary refer to the original
-        `pairs` list, not the individual batches.
-
-        None means the LLM failed to provide a usable verdict.
-        """
-
-        verdicts = {i: None for i in range(len(pairs))}
-
-        for start in range(0, len(pairs), batch_size):
-            batch = pairs[start:start + batch_size]
-
-            batch_verdicts = self.llm_check_batch(batch)
-
-            for batch_index, verdict in batch_verdicts.items():
-                original_index = start + batch_index
-                verdicts[original_index] = verdict
-
-        return verdicts
-    
-    def build_unmatched_verification_prompt(self, k_q, pm_q):
-        return f"""You are verifying whether two prediction market questions describe the exact same real-world resolution condition, for cross-platform arbitrage matching.
-
-    IMPORTANT: unlike normal verification, NOTHING about these two questions has been pre-checked. You must independently verify ALL of the following before considering this a match:
-    - The deadlines must resolve to the same real-world date/timeframe. "Before September" means before September 1 (i.e. by August 31), not by September 30.
-    - The questions must not be negations/antonyms of each other (watch for "not", "won't", "fail to", "remain", "stay").
-    - If both mention specific sports teams, they must be the exact same two teams / same matchup.
-    - The actual resolution CONDITION must be the same event — use domain knowledge where relevant (e.g. "Golden Boot" = top goalscorer, an objective stat; "Golden Ball"/"MVP" are subjective awards NOT interchangeable with objective stats, even for the same person).
-
-    Two markets are a MATCH only if they would resolve YES/NO identically under every realistic outcome. Notable domain-knowledge cases:
-    - "Golden Boot" / "top goalscorer" are the same objective stat-based outcome — IS a match.
-    - "Golden Ball" / "MVP" / "Player of the Tournament" are subjectively voted — NOT interchangeable with objective stat outcomes (goals scored, leading scorer), even for the same person.
-    - "Golden Ball" / "MVP", "Michael Jordan Trophy" / "MVP"  - these resolve to the same outcome. Referring to winning an award by the name of the trophy representing it IS the same as winning the award title.
-    - "Lead the tournament in X" and "score N+ X" are NEVER a match, regardless of whether N seems high enough to plausibly guarantee the lead. Leading is a relative comparison against whoever else is in the tournament; a specific numeric threshold is an absolute count. Do not reason about whether N is "probably enough" to lead — always treat these as different conditions.
-    - "Silver Boot" means second-highest scorer specifically, not "top" — do not confuse with Golden Boot/top scorer.
-    - Rate-related phrasing ("Fed cuts rates" / "FOMC lowers rates" / "rate cut") describing the same underlying decision IS a match regardless of which institution name is used.
-
-    Kalshi question: "{k_q}"
-    Polymarket question: "{pm_q}"
-
-    Return ONLY valid JSON, no preamble, no markdown fences:
-    {{"match": true or false, "reason": "one sentence, name the specific deadline/negation/team/domain-knowledge rule that determined this"}}"""
-    
-    def compare_unmatched_pair(self, k_q, pm_q):
-        prompt = self.build_unmatched_verification_prompt(k_q, pm_q)
-        response = httpx.post(
-            "http://localhost:11434/api/generate",
-            json={"model": "qwen2.5:14b", "prompt": prompt, "stream": False, "options": {"num_ctx": 4096}},
-            timeout=120
-        )
-        text = response.json()["response"].strip()
-        # print(text)
-        try:
-            start = text.index("{")
-            end = text.rindex("}") + 1
-            data = json.loads(text[start:end])
-        except (ValueError, json.JSONDecodeError):
-            print(f"  [parse failure] raw response: {text}")
+    def _ask_rules(self, pair: CandidatePair, polymarket_first: bool) -> dict | None:
+        text = self._post(self._rules_payload(pair, polymarket_first), timeout=240)
+        if text is None:
+            self.call_outcomes["stage2_failed"] += 1
             return None
-        
-        return data.get("match")
+
+        data = self._parse_json_object(text)
+        differences = data.get("differences") if data else None
+        valid = (
+            data is not None
+            and isinstance(data.get("same_resolution"), bool)
+            and isinstance(data.get("yes_aligned"), bool)
+            and isinstance(differences, list)
+            and isinstance(data.get("reason"), str)
+        )
+        if not valid:
+            log(LogLevel.LOW, f"  [stage2] invalid reply, raw response: {text}")
+            self.call_outcomes["stage2_invalid"] += 1
+            return None
+
+        return data
+
+    @staticmethod
+    def _normalize_differences(raw: list, timing_settled: bool = False) -> list[tuple[str, str]]:
+        """Entries may be {"kind": .., "detail": ..} objects or plain strings (kind "other").
+
+        Three reclassifications, all for complaints the 14B model produces by mistake:
+        - one market merely not mentioning a subject detail is wording, not a difference;
+        - how cancellations, ties, postponements or multiple winners are handled is fine print;
+        - when the title deadlines are already known to match, a complaint that is only about
+          dates is timing, whatever label the model gave it.
+        """
+        found = []
+        for item in raw:
+            if isinstance(item, dict):
+                kind = str(item.get("kind") or "other").strip().lower()
+                detail = str(item.get("detail") or "").strip()
+            else:
+                kind, detail = "other", str(item).strip()
+            if not detail:
+                continue
+
+            if kind in SILENCE_KINDS and _SILENCE.search(detail):
+                kind = "risk"
+            elif kind not in RISK_KINDS and _FINE_PRINT.search(detail) and not _REAL_DIFFERENCE.search(detail):
+                kind = "risk"
+            elif (
+                timing_settled
+                and kind not in RISK_KINDS
+                and _DATE_LIKE.search(detail)
+                and not _NOT_JUST_DATES.search(detail)
+            ):
+                kind = "timing"
+
+            found.append((kind, detail))
+        return found
+
+    @staticmethod
+    def _labels_disagree(pair: CandidatePair) -> bool:
+        """True when both markets name what YES means and the two names share no word
+        ("Lakers" vs "Celtics"): a mix-up of sides is then possible and must be ruled out."""
+        def words(label: str) -> set[str]:
+            return {w for w in text_extraction.normalize_text(label or "").split() if w not in constants.NOISE_WORDS}
+
+        pm_words, k_words = words(pair.pm_yes_label), words(pair.k_yes_label)
+        return bool(pm_words) and bool(k_words) and not (pm_words & k_words)
+
+    @staticmethod
+    def _answer_passes(answer: dict, differences: list[tuple[str, str]], timing_settled: bool,
+                       strict_alignment: bool = False) -> bool:
+        material = [
+            d for d in differences
+            if d[0] not in RISK_KINDS and not (timing_settled and d[0] == "timing")
+        ]
+        if material:
+            return False
+
+        # When the two YES options could be opposite sides, the model's own alignment flag
+        # is binding even if it explains nothing.
+        if strict_alignment and not answer["yes_aligned"]:
+            return False
+
+        # The model listed what it found and none of it is a different bet (only fine
+        # print or already-settled timing). Its own true/false flags often contradict
+        # such a list ("yes_aligned: false" with no alignment problem listed), so the
+        # listed evidence decides. With nothing listed, its flags are all there is, and
+        # a bare "not the same" or "not aligned" stays a rejection.
+        if differences:
+            return True
+
+        return answer["same_resolution"] and answer["yes_aligned"]
+
+    def verify_with_rules(self, pair: CandidatePair) -> bool | None:
+        """Second, stricter check of a pair stage 1 approved.
+
+        Shows the model both markets' resolution rules, YES meanings, outcomes and
+        close times, and asks twice with the markets in swapped order. The pair
+        passes only if both answers say the markets are the same bet, YES is
+        aligned, and no material difference is listed. None means the check
+        could not be completed (treated as not confirmed).
+        """
+        key = None
+        if self.cache is not None:
+            key = verdict_cache.make_key(
+                "stage2", self._rules_payload(pair, True), self._rules_payload(pair, False)
+            )
+            hit = self.cache.get(key)
+            if hit is not None:
+                self.cache_hits["stage2"] += 1
+                pair.stage2_reasons = list(hit["reasons"])
+                log(LogLevel.HIGH, f"  [stage2] cached verdict={hit['verdict']} kalshi={pair.kalshi_id} pm={pair.polymarket_id}")
+                return hit["verdict"]
+
+        answers = []
+
+        for polymarket_first in (True, False):
+            answer = self._ask_rules(pair, polymarket_first)
+            if answer is None:
+                return None
+            answers.append(answer)
+
+        pair.stage2_reasons = [a["reason"] for a in answers]
+
+        # Date wording ("before Jan 1" vs "by Dec 31") is a calendar fact the
+        # deterministic stage already settled; the model is unreliable at it, so a
+        # "timing" objection is set aside when the title deadlines end on the same day.
+        timing_settled = same_deadline_window(pair.pm_deadline, pair.k_deadline)
+        differences = [self._normalize_differences(a["differences"], timing_settled) for a in answers]
+        pair.stage2_risks = list(dict.fromkeys(
+            detail for found in differences for kind, detail in found if kind in RISK_KINDS
+        ))
+
+        strict_alignment = self._labels_disagree(pair)
+        passed = all(
+            self._answer_passes(answer, found, timing_settled, strict_alignment)
+            for answer, found in zip(answers, differences)
+        )
+
+        log(
+            LogLevel.HIGH,
+            f"  [stage2] kalshi={pair.kalshi_id} pm={pair.polymarket_id} "
+            f"{'CONFIRMED' if passed else 'REJECTED'}: {pair.stage2_reasons}",
+        )
+        self.call_outcomes["stage2_confirmed" if passed else "stage2_rejected"] += 1
+
+        if key is not None:
+            self.cache.put(
+                key, stage=2, kalshi_id=pair.kalshi_id, polymarket_id=pair.polymarket_id,
+                verdict=passed, reasons=pair.stage2_reasons,
+                details={
+                    "kalshi_question": pair.kalshi_question,
+                    "polymarket_question": pair.polymarket_question,
+                    "differences": [[f"{kind}: {detail}" for kind, detail in found] for found in differences],
+                },
+            )
+
+        return passed

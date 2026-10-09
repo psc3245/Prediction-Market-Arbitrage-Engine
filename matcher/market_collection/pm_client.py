@@ -1,120 +1,189 @@
-from models import Market, MarketClient
-from datetime import datetime
-import httpx
-import asyncio
-import time
 import json
+import re
+from urllib.parse import urlencode
 
-PM_URL = f"https://gamma-api.polymarket.com/markets/keyset"
+import httpx
+
+from util.log import log, LogLevel
+from market_collection.common import (
+    Market, MarketClient, iter_pages, parse_iso, to_float, utc_now, window,
+)
+
+PM_URL = "https://gamma-api.polymarket.com/markets/keyset"
+PAGE_SIZE = 100
+MIN_VOLUME_24H = 10
+MIN_LIQUIDITY = 500
+PROGRESS_EVERY_PAGES = 100
+_OVER_UNDER = re.compile(r"\b(?:o/u|over\s*/\s*under)\b", re.IGNORECASE)
+
 
 class PMClient(MarketClient):
-    def __init__(self):
-        self.http_client = httpx.Client(timeout=10)
-        self.async_client = httpx.AsyncClient(timeout=10)
-        
-    async def get_order_book(self):
-        pass
-    
-    async def list_all_markets(self):
-        markets = []
-        next_cursor = None
-        begin = int(time.time())
-        count_429 = 0
-        seen_cursors = set()
-        page = 0
+    def __init__(self, client: httpx.AsyncClient | None = None):
+        self._injected_client = client
+        self.complete = True
+        self.skipped = 0
 
-        while len(markets) < 5000:
-            page += 1
-            url = f"{PM_URL}?limit=100&closed=false"
+    def build_url(self, cursor: str | None, start, end) -> str:
+        # The server applies these filters; every market is re-checked in
+        # pm_clob_to_market, so a parameter the API ignored cannot let junk through.
+        params = {
+            "limit": PAGE_SIZE,
+            "closed": "false",
+            "liquidity_num_min": MIN_LIQUIDITY,
+            "end_date_min": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "end_date_max": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        if cursor:
+            params["after_cursor"] = cursor
+        return f"{PM_URL}?{urlencode(params)}"
 
-            if next_cursor:
-                url += f"&after_cursor={next_cursor}"
+    async def list_all_markets(self) -> list[Market]:
+        self.complete = True
+        self.skipped = 0
+        status = {"complete": True}
+        markets: dict[str, Market] = {}
+        start, end = window()
+        client = self._injected_client or httpx.AsyncClient(timeout=20)
+        begun = utc_now()
+        pages = 0
+        seen = 0
 
-            response = await self.async_client.get(url)
+        try:
+            async for data in iter_pages(
+                client,
+                lambda cursor: self.build_url(cursor, start, end),
+                lambda data: data.get("next_cursor"),
+                label="pm_client",
+                status=status,
+            ):
+                pages += 1
+                for raw in data.get("markets") or []:
+                    seen += 1
+                    try:
+                        parsed = self.pm_clob_to_markets(raw, start, end)
+                    except (KeyError, TypeError, ValueError, AttributeError) as e:
+                        self.skipped += 1
+                        log(LogLevel.HIGH, f"[pm_client] skipping malformed market: {type(e).__name__}: {e}")
+                        continue
+                    for market in parsed:
+                        markets[market.market_id] = market
 
-            if response.status_code == 429:
-                print(f"[pm_client] 429 rate limited (count={count_429 + 1}), sleeping")
-                count_429 += 1
-                await asyncio.sleep(1)
-                continue
+                if pages % PROGRESS_EVERY_PAGES == 0:
+                    log(LogLevel.LOW, f"[pm_client] page {pages}: scanned {seen:,}, kept {len(markets):,}")
+        finally:
+            if self._injected_client is None:
+                await client.aclose()
 
-            data = response.json()
-            raw_count = len(data.get("markets", []))
-            kept_before = len(markets)
-
-            for m in data.get("markets", []):
-                new = self.pm_clob_to_market(m)
-                if new:
-                    markets.append(new)
-
-            next_cursor = data.get("next_cursor")
-
-            # print(
-            #     f"[pm_client] page {page} | raw={raw_count} "
-            #     f"kept={len(markets) - kept_before} cumulative={len(markets)} "
-            #     f"next_cursor={next_cursor!r}"
-            # )
-
-            if next_cursor and next_cursor in seen_cursors:
-                print(
-                    f"[pm_client] WARNING: cursor {next_cursor!r} seen before "
-                    f"on page {page} - pagination may be stuck in a loop"
-                )
-            seen_cursors.add(next_cursor)
-
-            if not next_cursor:
-                break
-
-        print(
-            f"[pm_client] done: {len(markets)} markets kept across "
-            f"{page} pages in {int(time.time()) - begin}s (429s={count_429})"
+        self.complete = status["complete"]
+        log(
+            LogLevel.LOW,
+            f"[pm_client] done: {len(markets):,} markets kept of {seen:,} scanned across {pages} pages "
+            f"({self.skipped} malformed skipped) in {(utc_now() - begun).seconds}s"
+            + ("" if self.complete else "  ** PARTIAL: fetching stopped early **"),
         )
+        return list(markets.values())
 
-        return markets # , count_429, float(time.time()) - begin
-            
-    
-    async def _connect(self):
-        pass
-    
-    async def _disconnect(self):
-        pass
-    
-    async def _request(self):
-        pass
-    
-    def pm_clob_to_market(self, clob_market):
-        id = clob_market.get('id')
-        question = clob_market.get('question')
-        yes_ask = float(clob_market.get('bestAsk') or 0)
-        yes_bid = float(clob_market.get('bestBid') or 0)
-        volume_24h = clob_market.get('volume24hr')
-        if volume_24h is None or float(volume_24h) < 10: 
-            return None
-        liquidity = float(clob_market.get('liquidity') or 0)
-        if liquidity <= 500:
-            return None
-        url = None
-        close_time = clob_market.get('endDate')
-        
-        
-        title = clob_market.get('question', '')
-        sub_title = clob_market.get('groupItemTitle', '')
+    @staticmethod
+    def parse_outcomes(raw) -> tuple[str, ...]:
+        """Polymarket sends outcomes as a JSON-encoded string, e.g. '["Yes", "No"]'."""
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                return ()
+        if not isinstance(raw, list):
+            return ()
+        return tuple(str(item) for item in raw)
+
+    @staticmethod
+    def option_title(question: str, outcome: str) -> str:
+        """Title of the binary market 'YES = this outcome' split out of a multi-outcome market."""
+        if outcome.strip().lower() in ("over", "under"):
+            # "Team A vs. Team B: O/U 5.5" -> "Team A vs. Team B: Over 5.5", so the
+            # direction sits next to the number where threshold extraction reads it.
+            replaced, count = _OVER_UNDER.subn(outcome.strip(), question)
+            if count:
+                return replaced
+        return f"{question} - {outcome}"
+
+    def pm_clob_to_markets(self, d: dict, start=None, end=None) -> list[Market]:
+        """One platform market -> its binary markets.
+
+        A Yes/No market is already binary and yields itself. A market whose
+        outcomes are anything else (a moneyline, a spread, Over/Under, Up/Down) is
+        really one proposition per outcome, so it is split into one virtual binary
+        market per outcome: YES = that outcome. Their ids are "<id>:<outcome index>".
+        """
+        market_id = d.get("id")
+        title = (d.get("question") or "").strip()
+        if market_id is None or not title:
+            return []
+
+        if d.get("closed") or d.get("archived") or d.get("active") is False:
+            return []
+        if d.get("acceptingOrders") is False:
+            return []
+
+        if to_float(d.get("volume24hr")) < MIN_VOLUME_24H:
+            return []
+
+        liquidity = to_float(d.get("liquidityNum"), default=to_float(d.get("liquidity")))
+        if liquidity <= MIN_LIQUIDITY:
+            return []
+
+        close_time = parse_iso(d.get("endDate"))
+        if close_time is None:
+            return []
+        if start is not None and not (start <= close_time <= end):
+            return []
+
+        sub_title = (d.get("groupItemTitle") or "").strip()
 
         if sub_title and sub_title.lower() not in title.lower():
             match_key = f"{title} - {sub_title}"
         else:
             match_key = title
-            
-        return Market(
-            platform="polymarket",
-            market_id=id,
-            question=question,
-            match_key=match_key,
-            yes_ask=yes_ask,
-            yes_bid=yes_bid,
-            volume_24h=volume_24h,
-            liquidity=liquidity,
-            url="",
-            close_time=close_time
-        )
-    
+
+        outcomes = self.parse_outcomes(d.get("outcomes"))
+
+        rules = (d.get("description") or "").strip()
+        source = (d.get("resolutionSource") or "").strip()
+        if source:
+            rules = f"{rules}\nResolution source: {source}".strip()
+
+        source_id = str(market_id)
+
+        if tuple(o.lower() for o in outcomes) == ("yes", "no"):
+            return [Market(
+                platform="polymarket", market_id=source_id, question=title, match_key=match_key,
+                close_time=close_time, url="", rules=rules, yes_label="", outcomes=outcomes,
+                source_id=source_id, outcome_index=0,
+            )]
+
+        # Fewer than two labelled outcomes cannot be turned into a proposition.
+        if len(outcomes) < 2:
+            return []
+
+        virtual = []
+        for index, outcome in enumerate(outcomes):
+            outcome = outcome.strip()
+            if not outcome:
+                continue
+            others = [o for i, o in enumerate(outcomes) if i != index]
+            other = others[0] if len(others) == 1 else "Any other outcome"
+
+            virtual.append(Market(
+                platform="polymarket",
+                market_id=f"{source_id}:{index}",
+                question=self.option_title(title, outcome),
+                match_key=self.option_title(match_key, outcome),
+                close_time=close_time,
+                url="",
+                rules=f"{rules}\nThis market is YES when the outcome \"{outcome}\" wins; NO otherwise.".strip(),
+                yes_label=outcome,
+                outcomes=(outcome, other),
+                source_id=source_id,
+                outcome_index=index,
+            ))
+
+        return virtual
