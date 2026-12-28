@@ -32,10 +32,10 @@ public class KalshiOrderbookSnapshotMsg
     public long Clock { get; set; }
     
     [JsonPropertyName("yes_dollars_fp")]
-    List<List<String>> YesDollars { get; set; }
+    public List<List<String>> YesDollars { get; set; }
     
     [JsonPropertyName("no_dollars_fp")]
-    List<List<String>> NoDollars { get; set; }
+    public List<List<String>> NoDollars { get; set; }
 }
 
 public class KalshiOrderbookDeltaMsg

@@ -8,11 +8,11 @@ public class Order : IComparable<Order>, IEquatable<Order>
         this.ShareQuantity = shares;
     }
     public decimal SharePrice { get; init; }
-    public decimal ShareQuantity { get; init; }
+    public decimal ShareQuantity { get; set; }
 
     public static bool operator ==(Order p1, Order p2)
     {
-        return p1.SharePrice == p2.SharePrice &&  p1.ShareQuantity == p2.ShareQuantity;
+        return p1?.SharePrice == p2?.SharePrice &&  p1?.ShareQuantity == p2?.ShareQuantity;
     }
 
     public static bool operator !=(Order p1, Order p2)

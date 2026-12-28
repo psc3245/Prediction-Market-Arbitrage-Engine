@@ -67,8 +67,18 @@ public class KalshiClient
         } 
     }
 
+    public void RegisterBooks(List<string> tickers)
+    {
+        foreach (var ticker in tickers)
+        {
+            _bookUpdateSink.RegisterBook(ticker);
+        }
+    }
+
     public async Task ConnectAndUpdateOrderbook(List<string> tickers, CancellationToken ct)
     {
+        RegisterBooks(tickers);
+        
         using var ws = new ClientWebSocket();
 
         var WSParameters = PrepareWSParameters();

@@ -71,7 +71,6 @@ KalshiClient kalshi = new KalshiClient(config["Kalshi:ApiKeyId"], config["Kalshi
 
 List<string> tickers = await kalshi.GetAllMarketsAsync();
 
-
 CancellationToken ct = new CancellationToken();
 
 await kalshi.ConnectAndUpdateOrderbook(tickers, ct);

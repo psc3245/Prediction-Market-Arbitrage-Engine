@@ -4,20 +4,34 @@ namespace Orderbook.Kalshi;
 
 public class KalshiBookUpdateSink
 {
+    private Dictionary<string, KalshiOrderbook> _orderbooks;
     public KalshiBookUpdateSink()
     {
-        
+        _orderbooks = new Dictionary<string, KalshiOrderbook>();
     }
 
-
-    public void ProcessSnapshot(KalshiOrderbookSnapshotMsg? dataA)
+    public void RegisterBook(string ticker)
     {
-        Console.WriteLine("Received snapshot for ticker: " +  dataA.Ticker);
+        KalshiOrderbook orderbook = new KalshiOrderbook(ticker);
+        _orderbooks.Add(ticker, orderbook);
     }
 
-    public void ProcessDelta(KalshiOrderbookDeltaMsg? dataA)
+    public void RegisterBook(KalshiOrderbook orderbook)
     {
-        Console.WriteLine("Received update for ticker: " +  dataA.Ticker);
+        _orderbooks.Add(orderbook.Ticker, orderbook);
+    }
 
+    public void ProcessSnapshot(KalshiOrderbookSnapshotMsg dataA)
+    {
+        KalshiOrderbook orderbook = _orderbooks[dataA.Ticker];
+        orderbook.ProcessBookSnapshot(dataA);
+        var totalCount = dataA.YesDollars?.Count +  dataA.NoDollars?.Count;
+        Console.WriteLine($"Received {dataA.Ticker}: {totalCount} orders");
+    }
+
+    public void ProcessDelta(KalshiOrderbookDeltaMsg dataA)
+    {
+        KalshiOrderbook orderbook = _orderbooks[dataA.Ticker];
+        orderbook.ProcessBookDelta(dataA);
     }
 }
