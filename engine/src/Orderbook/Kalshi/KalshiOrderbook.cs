@@ -9,32 +9,30 @@ public class KalshiOrderbook
     public Guid Id { get; set; }
     public string Ticker { get; set; }
     public Market Market { get; set; }
-    public PriorityQueue<Order, decimal> _yesOrders = new PriorityQueue<Order, decimal>();
-    public PriorityQueue<Order, decimal> _noOrders = new PriorityQueue<Order, decimal>();
+    public SortedDictionary<Order, decimal> _yesOrders = new SortedDictionary<Order, decimal>();
+    public SortedDictionary<Order, decimal> _noOrders = new SortedDictionary<Order, decimal>(Comparer<Order>.Create((x, y) => y.CompareTo(x)));
     
-
-    private KalshiClient _client;
 
     public KalshiOrderbook(string ticker)
     {
         this.Ticker = ticker;
         this.Id = new Guid();
-        this._client =  new KalshiClient();
     }
 
     public void SetBooks(GenericBookResponse book)
     {
         var cast = (KalshiBookResponse)book;
         var unwrapped = cast.KalshiOrderList;
-        if (unwrapped.YesDollars.Count > 0 && unwrapped.NoDollars.Count > 0)
+        if (unwrapped.YesDollars.Count > 0)
         {
             _yesOrders.Clear();
             foreach (var orderList in unwrapped.YesDollars)
             {
-                try {
+                try
+                {
                     decimal.TryParse(orderList[0], out var price);
                     decimal.TryParse(orderList[1], out var shares);
-                    _yesOrders.Enqueue(new Order(price, shares), price);
+                    _yesOrders.Add(new Order(price, shares), price);
                 }
                 catch (Exception e)
                 {
@@ -42,6 +40,13 @@ public class KalshiOrderbook
                     Console.WriteLine("Message :{0} ", e.Message);
                 }
             }
+        }
+        else
+        {
+            Console.WriteLine("No Yes Dollars Book");
+        }
+        
+        if (unwrapped.NoDollars.Count > 0) { 
             _noOrders.Clear();
             foreach (var orderList in unwrapped.NoDollars)
             {
@@ -49,7 +54,7 @@ public class KalshiOrderbook
                 {
                     decimal.TryParse(orderList[0], out var price);
                     decimal.TryParse(orderList[1], out var shares);
-                    _noOrders.Enqueue(new Order(price, shares), price);
+                    _noOrders.Add(new Order(price, shares), price);
                 }
                 catch (Exception e)
                 {
@@ -59,37 +64,21 @@ public class KalshiOrderbook
                 
             }
         }
+        else
+        {
+            Console.WriteLine("No No Dollars Book");
+        }
     }
 
-    public PriorityQueue<Order, decimal> GetYesOrders()
+    public SortedDictionary<Order, decimal> GetYesOrders()
     {
         return _yesOrders;
     } 
     
-    public PriorityQueue<Order, decimal> GetNoOrders()
+    public SortedDictionary<Order, decimal> GetNoOrders()
     {
         return _noOrders;
     } 
-
-    public async Task<bool> RefreshOrderAsync()
-    {
-        try
-        {
-            var orders = await _client.GetOrdersByTickerAsync(Ticker);
-            if (orders == null)
-            {
-                throw new Exception("No orders found for ticker " + Ticker);
-            }
-            SetBooks(orders);
-            return true;
-        }
-        catch (Exception e)
-        {
-            Console.WriteLine("Error: " + e);
-        }
-
-        return false;
-    }
 
     public void PrintBook()
     {
@@ -100,9 +89,9 @@ public class KalshiOrderbook
         }
         else
         {
-            foreach (var (order, priority) in _yesOrders.UnorderedItems)
+            foreach (var order in _yesOrders)
             {
-                Console.WriteLine("{0} shares available at {1} $", order.ShareQuantity, order.SharePrice);
+                Console.WriteLine("{0} shares available at {1} $", order.Value, order.Key);
             }
         }
 
@@ -114,9 +103,9 @@ public class KalshiOrderbook
         }
         else
         {
-            foreach (var (order, priority) in _noOrders.UnorderedItems)
+            foreach (var order in _noOrders)
             {
-                Console.WriteLine("{0} shares available at {1} $", order.ShareQuantity, order.SharePrice);
+                Console.WriteLine("{0} shares available at {1} $", order.Value, order.Key);
             }
         }
     }
