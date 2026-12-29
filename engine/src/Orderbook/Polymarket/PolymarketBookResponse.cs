@@ -1,9 +1,8 @@
 using System.Text.Json.Serialization;
-using Core.Entities;
 
 namespace Orderbook.Polymarket;
 
-public class PolymarketBookResponse : GenericBookResponse
+public class PolymarketBookResponse
 {
     [JsonPropertyName("marketData")] 
     public MarketData MarketData { get; set; }

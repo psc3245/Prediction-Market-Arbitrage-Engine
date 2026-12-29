@@ -1,6 +1,5 @@
 using System.Net.WebSockets;
 using System.Text;
-using Core.Entities;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Core.Responses;
@@ -15,6 +14,7 @@ public class KalshiClient
 {
     private HttpClient _httpClient;
     private ClientWebSocket _clientWebSocket;
+    private KalshiService _kalshiService;
     private KalshiBookUpdateSink _bookUpdateSink;
     private string _kalshiApiKeyId;
     private string _kalshiPrivateKey;
@@ -24,6 +24,7 @@ public class KalshiClient
         this._bookUpdateSink =  bookUpdateSink;
         this._kalshiApiKeyId = kalshiApiKeyId;
         this._kalshiPrivateKey = kalshiPrivateKey;
+        this._kalshiService = new KalshiService();
     }
     public KalshiClient()
     {
@@ -46,7 +47,7 @@ public class KalshiClient
         }
         return tickers;
     }
-    public async Task<GenericBookResponse?> GetOrdersByTickerAsync(string ticker)
+    public async Task<KalshiBookResponse?> GetOrdersByTickerAsync(string ticker)
     {
         var url = ConstructOrderbookUrlFromTicker(ticker);
         try
@@ -153,18 +154,20 @@ public class KalshiClient
             }
 
             string message = Encoding.UTF8.GetString(buffer, 0, result.Count);
-            var parsed = JsonSerializer.Deserialize<KalshiOrderbookSnapshotJson<JsonElement>>(message);
+            var parsed = JsonSerializer.Deserialize<KalshiOrderbookResponseJson<JsonElement>>(message);
             if (parsed != null)
             {
                 switch (parsed.Type)
                 {
                     case "orderbook_snapshot":
                         var dataA = parsed.Message.Deserialize<KalshiOrderbookSnapshotMsg>();
-                        _bookUpdateSink.ProcessSnapshot(dataA);
+                        var snapshot = _kalshiService.KalshiOrderbookSnapshotMap(dataA);
+                        _bookUpdateSink.ProcessSnapshot(snapshot);
                         break;
                     case "orderbook_delta":
                         var dataB = parsed.Message.Deserialize<KalshiOrderbookDeltaMsg>();
-                        _bookUpdateSink.ProcessDelta(dataB);
+                        var delta = _kalshiService.KalshiOrderbookDeltaMap(dataB);
+                        _bookUpdateSink.ProcessDelta(delta);
                         break;
                 }
             }

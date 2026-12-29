@@ -1,26 +1,20 @@
-using Core.Entities;
-using Core.Responses;
-using Microsoft.VisualBasic.CompilerServices;
-using Orderbook.Kalshi.WebSockets;
+namespace Core;
 
-namespace Orderbook.Kalshi;
-
-public class KalshiOrderbook 
+public class Orderbook
 {
     public Guid Id { get; set; }
     public string Ticker { get; set; }
-    public Market Market { get; set; }
     public SortedDictionary<decimal, Order> _yesOrders = new ();
     public SortedDictionary<decimal, Order> _noOrders = new ();
     
 
-    public KalshiOrderbook(string ticker)
+    public Orderbook(string ticker)
     {
         this.Ticker = ticker;
         this.Id = new Guid();
     }
 
-    public void ProcessBookSnapshot(KalshiOrderbookSnapshotMsg snapshot)
+    public void ProcessBookSnapshot(OrderbookSnapshot snapshot)
     {
         if (snapshot.YesDollars?.Count > 0)
         {
@@ -69,7 +63,7 @@ public class KalshiOrderbook
         }
     }
 
-    public void ProcessBookDelta(KalshiOrderbookDeltaMsg delta)
+    public void ProcessBookDelta(OrderbookDelta delta)
     {
         var price = decimal.TryParse(delta.Price, out var p);
         var fpDelta = decimal.TryParse(delta.FpDelta, out var fp);
@@ -92,57 +86,6 @@ public class KalshiOrderbook
         }
         Console.WriteLine("Updated orderbook {0} for price {1}", delta.Ticker, delta.Price);
     }
-
-    // public void SetBooks(GenericBookResponse book)
-    // {
-    //     var cast = (KalshiBookResponse)book;
-    //     var unwrapped = cast.KalshiOrderList;
-    //     if (unwrapped.YesDollars.Count > 0)
-    //     {
-    //         _yesOrders.Clear();
-    //         foreach (var orderList in unwrapped.YesDollars)
-    //         {
-    //             try
-    //             {
-    //                 decimal.TryParse(orderList[0], out var price);
-    //                 decimal.TryParse(orderList[1], out var shares);
-    //                 _yesOrders.Add(new Order(price, shares), price);
-    //             }
-    //             catch (Exception e)
-    //             {
-    //                 Console.WriteLine("\nException Caught!");
-    //                 Console.WriteLine("Message :{0} ", e.Message);
-    //             }
-    //         }
-    //     }
-    //     else
-    //     {
-    //         Console.WriteLine("No Yes Dollars Book");
-    //     }
-    //     
-    //     if (unwrapped.NoDollars.Count > 0) { 
-    //         _noOrders.Clear();
-    //         foreach (var orderList in unwrapped.NoDollars)
-    //         {
-    //             try
-    //             {
-    //                 decimal.TryParse(orderList[0], out var price);
-    //                 decimal.TryParse(orderList[1], out var shares);
-    //                 _noOrders.Add(new Order(price, shares), price);
-    //             }
-    //             catch (Exception e)
-    //             {
-    //                 Console.WriteLine("\nException Caught!");
-    //                 Console.WriteLine("Message :{0} ", e.Message);
-    //             }
-    //             
-    //         }
-    //     }
-    //     else
-    //     {
-    //         Console.WriteLine("No No Dollars Book");
-    //     }
-    // }
 
     public SortedDictionary<decimal, Order> GetYesOrders()
     {

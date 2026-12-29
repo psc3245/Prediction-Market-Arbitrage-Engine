@@ -1,6 +1,4 @@
-using Core.Entities;
-using Core.Responses;
-using Microsoft.VisualBasic.CompilerServices;
+using Core;
 
 namespace Orderbook.Polymarket;
 
@@ -8,7 +6,6 @@ public class PolymarketOrderbook
 {
     public Guid Id { get; set; }
     public string Ticker { get; set; }
-    public Market Market { get; set; }
     public SortedDictionary<Order, decimal> _yesOrders = new SortedDictionary<Order, decimal>();
     public SortedDictionary<Order, decimal> _noOrders = new SortedDictionary<Order, decimal>(Comparer<Order>.Create((x, y) => y.CompareTo(x)));
     
@@ -22,7 +19,7 @@ public class PolymarketOrderbook
         this._client =  new PolymarketClient();
     }
 
-    public void SetBooks(GenericBookResponse book)
+    public void SetBooks(PolymarketBookResponse book)
     {
         var cast = (PolymarketBookResponse)book;
         var unwrapped = cast.MarketData;

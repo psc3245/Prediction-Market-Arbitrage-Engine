@@ -1,4 +1,4 @@
-namespace Core.Entities;
+namespace Core;
 
 public class Order : IComparable<Order>, IEquatable<Order>
 {

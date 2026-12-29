@@ -1,9 +1,8 @@
 using System.Text.Json.Serialization;
-using Core.Entities;
 
 namespace Core.Responses;
 
-public class KalshiBookResponse : GenericBookResponse
+public class KalshiBookResponse
 {
     [JsonPropertyName("orderbook_fp")] 
     public KalshiOrderList KalshiOrderList { get; set; }

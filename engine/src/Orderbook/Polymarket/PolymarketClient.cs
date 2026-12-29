@@ -1,5 +1,4 @@
 using System.Text.Json;
-using Core.Entities;
 
 namespace Orderbook.Polymarket;
 
@@ -28,7 +27,7 @@ public class PolymarketClient
         return tickers;
     }
 
-    public async Task<GenericBookResponse?> GetOrdersByTickerAsync(string ticker)
+    public async Task<PolymarketBookResponse?> GetOrdersByTickerAsync(string ticker)
     {
         var url = ConstructOrderbookUrlFromTicker(ticker);
         try

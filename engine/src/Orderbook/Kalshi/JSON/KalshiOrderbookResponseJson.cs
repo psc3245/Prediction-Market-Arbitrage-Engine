@@ -2,7 +2,7 @@ using System.Text.Json.Serialization;
 
 namespace Orderbook.Kalshi.WebSockets;
 
-public class KalshiOrderbookSnapshotJson<T>
+public class KalshiOrderbookResponseJson<T>
 {
     [JsonPropertyName("type")]
     public string Type { get; set; }
