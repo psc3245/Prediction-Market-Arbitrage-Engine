@@ -1,7 +1,9 @@
+import re
 from urllib.parse import urlencode
 
 import httpx
 
+from util import games
 from util.log import log, LogLevel
 from market_collection.common import (
     Market, MarketClient, iter_pages, parse_iso, to_float, utc_now, window,
@@ -10,6 +12,7 @@ from market_collection.common import (
 KALSHI_URL = "https://external-api.kalshi.com/trade-api/v2/markets"
 VOLUME_THRESHOLD = 1
 PAGE_SIZE = 1000
+_PAYOUT_SCHEDULE = re.compile(r"\beach (?:yes|no) contract pays\b|\blinear payout\b", re.IGNORECASE)
 
 
 class KalshiClient(MarketClient):
@@ -74,6 +77,9 @@ class KalshiClient(MarketClient):
             return None
         if d.get("primary_participant_key"):
             return None
+        # "Each Yes contract pays per point scored": a payout schedule, not a yes/no bet.
+        if _PAYOUT_SCHEDULE.search(d.get("rules_primary") or ""):
+            return None
         if to_float(d.get("volume_24h_fp")) < VOLUME_THRESHOLD:
             return None
 
@@ -94,6 +100,9 @@ class KalshiClient(MarketClient):
             match_key = f"{title} - {sub_title}"
         else:
             match_key = title
+
+        # Game titles do not name the game ("Michigan St. wins"); the rules do.
+        match_key = games.game_key(d.get("rules_primary")) or match_key
 
         rules = "\n".join(
             part.strip() for part in (d.get("rules_primary"), d.get("rules_secondary")) if part and part.strip()

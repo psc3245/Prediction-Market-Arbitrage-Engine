@@ -2,13 +2,19 @@ import argparse
 import asyncio
 import json
 import os
+import signal
+import time
 from datetime import datetime
 
 from generate_pairs import MatchResult, match
+from market_collection import common
 from util import verdict_cache
+from util.export import DEFAULT_PATH as DEFAULT_OUTPUT, write_pairs
 from util.log import LogLevel, set_level
 
 REPORT_DIR = "data"
+# How often the engine's file is refreshed while a run is still going.
+OUTPUT_EVERY_SECONDS = 60
 
 
 def close_time_delta_days(pair) -> float | None:
@@ -34,6 +40,7 @@ def pair_to_dict(pair) -> dict:
         "polymarket_outcomes": list(pair.pm_outcomes),
         "same_matchup": pair.same_matchup,
         "close_time_delta_days": close_time_delta_days(pair),
+        "confirmed_by": "rule" if pair.rule_reason else "model",
         "stage1_reason": pair.stage1_reason,
         "stage2_reasons": pair.stage2_reasons,
         "stage2_risks": pair.stage2_risks,
@@ -90,8 +97,10 @@ def format_report(result: MatchResult) -> str:
     add(f"  Confirmed matches        {confirmed:,}  (kalshi pass={len(result.kalshi_matches):,}, pm pass={len(result.pm_matches):,})")
     add(f"  Runtime                  {result.runtime_seconds:,.1f}s")
 
+    if result.confirmed_by_rule:
+        add(f"  Confirmed by rule        {result.confirmed_by_rule:,}  (standard game bets, no LLM needed)")
     if result.llm_calls:
-        add(f"  LLM hit rate             {confirmed / result.llm_calls:.1%} of calls confirmed a match")
+        add(f"  LLM hit rate             {(confirmed - result.confirmed_by_rule) / result.llm_calls:.1%} of calls confirmed a match")
     if evaluated:
         add(f"  Filtered before LLM      {rejected / evaluated:.1%} of evaluated pairs")
 
@@ -164,20 +173,35 @@ def open_checkpoint(directory: str = REPORT_DIR):
     return path, on_confirm
 
 
-async def main(log_level: LogLevel, max_matches: int | None = None, verdicts_path: str | None = None) -> None:
+async def main(log_level: LogLevel, max_matches: int | None = None, verdicts_path: str | None = None,
+               output_path: str = DEFAULT_OUTPUT) -> None:
     set_level(log_level)
+    # asyncio.run() only acts on Ctrl+C at an await, and matching has none.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
 
     verdict_cache.use(verdicts_path)
     if verdicts_path:
         print(f"Verdict cache: {verdicts_path} (every LLM answer is saved there and reused on later runs)")
 
-    checkpoint_path, on_confirm = open_checkpoint()
+    checkpoint_path, checkpoint = open_checkpoint()
+    found = []
+    last_written = time.monotonic()
+
+    def on_confirm(pair, elapsed_seconds: float) -> None:
+        checkpoint(pair, elapsed_seconds)
+        nonlocal last_written
+        found.append(pair)
+        if time.monotonic() - last_written >= OUTPUT_EVERY_SECONDS:
+            write_pairs(found, output_path, complete=False)
+            last_written = time.monotonic()
+
     print(f"Each confirmed pair is saved to {checkpoint_path} as it is found.")
 
     try:
         result = await match(max_matches=max_matches, on_confirm=on_confirm)
     except KeyboardInterrupt:
         print(f"\nInterrupted. Pairs confirmed so far are in {checkpoint_path}")
+        print(write_pairs(found, output_path, complete=False))
         return
 
     print()
@@ -186,6 +210,8 @@ async def main(log_level: LogLevel, max_matches: int | None = None, verdicts_pat
     path = save_report(result)
     print()
     print(f"JSON report written to {path}")
+    complete = result.kalshi_complete and result.pm_complete and not result.stopped_early
+    print(write_pairs(result.confirmed, output_path, complete=complete))
 
 
 if __name__ == "__main__":
@@ -200,9 +226,13 @@ if __name__ == "__main__":
     parser.add_argument("--verdicts", default=verdict_cache.DEFAULT_PATH,
                         help=f"verdict cache file (default {verdict_cache.DEFAULT_PATH})")
     parser.add_argument("--no-verdict-cache", action="store_true", help="ask the LLM everything, ignoring and not writing the cache")
+    parser.add_argument("--out", default=DEFAULT_OUTPUT, help=f"where to write the pairs for the C# engine (default {DEFAULT_OUTPUT})")
+    parser.add_argument("--window-days", type=int, default=common.WINDOW_DAYS,
+                        help=f"only markets closing within this many days (default {common.WINDOW_DAYS})")
     args = parser.parse_args()
+    common.WINDOW_DAYS = args.window_days
 
     try:
-        asyncio.run(main(LogLevel[args.log.upper()], args.max_matches, None if args.no_verdict_cache else args.verdicts))
+        asyncio.run(main(LogLevel[args.log.upper()], args.max_matches, None if args.no_verdict_cache else args.verdicts, args.out))
     except KeyboardInterrupt:
         pass

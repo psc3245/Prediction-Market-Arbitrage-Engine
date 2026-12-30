@@ -278,10 +278,11 @@ def get_deadline(question: str) -> tuple | None:
         day = "01"
 
     # ---------------------------------------------------------
-    # Month without year -> current year
+    # Month without year -> the next time that month comes round
     # ---------------------------------------------------------
     if month is not None and year is None:
-        year = str(date.today().year)
+        today = date.today()
+        year = str(today.year + (int(month) < today.month))
 
     # ---------------------------------------------------------
     # Year only -> December 31
@@ -485,6 +486,13 @@ def extract_numeric_thresholds(question: str) -> list[tuple[float, str | None]]:
     """
 
     text = question.lower()
+
+    # The patterns below read digits only, so the sign of "-0.1%" is taken off here and put
+    # back at the end. It must touch the number and follow a space, so that ranges ("1-25"),
+    # scores ("2-1") and separators (" - ") do not count.
+    signed = r"(?<!\S)-(?=(\$?\d[\d,]*(?:\.\d+)?[kmb]?))"
+    negative_numbers = [m.group(1) for m in re.finditer(signed, text)]
+    text = re.sub(signed, "", text)
 
     thresholds: list[tuple[float, str | None]] = []
 
@@ -810,7 +818,8 @@ def extract_numeric_thresholds(question: str) -> list[tuple[float, str | None]]:
     # Remove duplicates.
     # ---------------------------------------------------------
 
-    return list(set(thresholds))
+    negatives = {parse_number(raw) for raw in negative_numbers}
+    return list({(-value if value in negatives else value, direction) for value, direction in thresholds})
 
 
 def _compile_keyword_patterns():

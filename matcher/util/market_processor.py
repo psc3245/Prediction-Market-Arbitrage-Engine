@@ -5,6 +5,7 @@ from typing import NamedTuple
 import re
 from collections import defaultdict
 import util.constants as constants
+import util.games as games
 import util.text_extraction as text_extraction
 
 
@@ -26,6 +27,7 @@ class Market:
     outcomes: tuple[str, ...] = ()
     source_id: str = ""
     outcome_index: int = 0
+    settles_at: datetime | None = None
 
 
 @dataclass
@@ -39,6 +41,8 @@ class ProcessedMarket:
     negation: int
     numeric_thresholds: list[tuple[float, str | None]]
     entity_words: frozenset[str]
+    # Set when the market is about one dated game.
+    game: games.Game | None = None
 
     def __eq__(self, other):
         if not isinstance(other, ProcessedMarket):
@@ -78,9 +82,14 @@ class MarketPreprocessor:
             outcomes=tuple(getattr(market_old, "outcomes", ()) or ()),
             source_id=getattr(market_old, "source_id", "") or "",
             outcome_index=getattr(market_old, "outcome_index", 0) or 0,
+            settles_at=getattr(market_old, "settles_at", None),
         )
 
         key = market.match_key
+
+        game = games.parse_game(key, market.yes_label)
+        if game:
+            return self._preprocess_game(market, game)
 
         deadline = text_extraction.get_deadline(key)
         cands = text_extraction.get_candidates(key, self.NLP)
@@ -96,6 +105,25 @@ class MarketPreprocessor:
             negation=text_extraction.negation_parity(key),
             numeric_thresholds=text_extraction.extract_numeric_thresholds(key),
             entity_words=text_extraction.entity_words(cands) | text_extraction.proper_noun_words(key),
+        )
+
+
+    @staticmethod
+    def _preprocess_game(market: Market, game: games.Game) -> ProcessedMarket:
+        """A game is identified by its teams and date, so the (slow) entity model is not needed."""
+        teams = list(game.teams)
+        deadline = ("by", game.day.strftime("%m-%d-%Y"), [])
+        return ProcessedMarket(
+            market=market,
+            deadline=deadline,
+            cands=teams,
+            rest=text_extraction.get_whats_left(game.statement, None, teams),
+            keyword_group_ids=set(),
+            professional_matchup=tuple(sorted(game.pro_teams)) if game.pro_teams else None,
+            negation=text_extraction.negation_parity(game.statement),
+            numeric_thresholds=text_extraction.extract_numeric_thresholds(game.statement),
+            entity_words=text_extraction.entity_words(teams),
+            game=game,
         )
 
 
@@ -118,7 +146,23 @@ class LookupTable:
         self.kalshi_by_pro_matchup = defaultdict(list)
         self.pm_by_pro_matchup = defaultdict(list)
 
+        # Games only ever match games, on (day, a word of a team's name).
+        self.kalshi_by_game = defaultdict(list)
+        self.pm_by_game = defaultdict(list)
+
+    @staticmethod
+    def _game_keys(game: games.Game) -> set[tuple]:
+        names = game.pro_teams or game.teams
+        return {(game.day, word) for name in names for word in games.team_words(name)}
+
     def add(self, market: ProcessedMarket):
+        if market.game:
+            is_kalshi = market.market.market_type == MarketType.KALSHI
+            index = self.kalshi_by_game if is_kalshi else self.pm_by_game
+            for key in self._game_keys(market.game):
+                index[key].append(market)
+            return
+
         if market.market.market_type == MarketType.KALSHI:
             self.kalshi_add(market)
         else:
@@ -174,6 +218,16 @@ class LookupTable:
         self,
         market: ProcessedMarket
     ) -> set[ProcessedMarket]:
+
+        if market.game:
+            is_kalshi = market.market.market_type == MarketType.KALSHI
+            index = self.pm_by_game if is_kalshi else self.kalshi_by_game
+            return {
+                candidate
+                for key in self._game_keys(market.game)
+                for candidate in index.get(key, ())
+                if games.same_game(market.game, candidate.game)
+            }
 
         candidates = set()
 
