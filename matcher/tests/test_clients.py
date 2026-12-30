@@ -6,7 +6,6 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 import pytest
 
-import util.text_extraction as te
 from market_collection import common
 from market_collection.common import FetchError, get_json, iter_pages
 from market_collection.kalshi_client import KalshiClient
@@ -227,6 +226,7 @@ def test_kalshi_parses_rules_labels_and_close_time():
     {"close_time": iso(-5)},
     {"close_time": None},
     {"title": ""},
+    {"rules_primary": "If Each Yes contract pays per points recorded by X, then the market resolves to Yes."},
 ])
 def test_kalshi_filters_out_unwanted_markets(overrides):
     _, markets = kalshi_markets(lambda r: httpx.Response(200, json={"markets": [kalshi_raw(**overrides)]}))
@@ -280,110 +280,154 @@ def test_kalshi_request_carries_the_close_window():
 
 
 # ----------------------------------------------------------------------
-# Polymarket
+# Polymarket US
 # ----------------------------------------------------------------------
-def pm_raw(market_id=101, **overrides):
+GAME = "the BAL Ravens vs CIN Bengals professional football game scheduled for December 31, 2026"
+LISTED = " at 8:15PM ET (as of the listing of the event's first instrument). Overtime is included."
+
+
+def pm_raw(slug="will-y", long=("Yes", None), short=("No", None), **overrides):
+    def side(is_long, description, team):
+        return {"long": is_long, "description": description, "team": {"name": team} if team else None}
+
     raw = {
-        "id": market_id, "question": "Will Y happen?", "outcomes": '["Yes", "No"]',
-        "description": "Resolves Yes if Y happens.", "resolutionSource": "",
-        "volume24hr": 500.0, "liquidityNum": 9000.0, "endDate": iso(30),
-        "active": True, "closed": False, "archived": False, "acceptingOrders": True,
-        "groupItemTitle": "",
+        "id": "1", "slug": slug, "question": "Will Y happen?", "title": "",
+        "description": "This market will settle to Yes if Y happens. Outcome sourced from Z.",
+        # Listed short side first: the order means nothing, only the `long` flag does.
+        "marketSides": [side(False, *short), side(True, *long)],
+        "outcomes": '["No","Yes"]', "endDate": iso(30), "status": "MARKET_STATUS_OPEN",
+        "active": True, "closed": False, "archived": False, "hidden": False,
+        "bestBidQuote": {"value": "0.40"}, "bestAskQuote": {"value": "0.42"},
+        "assetPriceTerms": None, "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_FUTURE",
     }
     raw.update(overrides)
     return raw
 
 
+def moneyline(**overrides):
+    return pm_raw(**{**dict(
+        slug="aec-nfl-bal-cin", long=("Ravens", "Baltimore Ravens"), short=("Bengals", "Cincinnati Bengals"),
+        sportsMarketTypeV2="SPORTS_MARKET_TYPE_MONEYLINE", question="Who will win? January 1, 2027 at 1:15 AM UTC",
+        description=f"This market will settle to the winner of {GAME}{LISTED}",
+    ), **overrides})
+
+
+def spread(line):
+    return pm_raw(
+        slug="asc-nfl-bal-cin", long=(f"{line:+}", "Baltimore Ravens"), short=(f"{-line:+}", "Cincinnati Bengals"),
+        sportsMarketTypeV2="SPORTS_MARKET_TYPE_SPREAD", line=line,
+        description=f"This market will settle to Yes if BAL Ravens covers a {line:+} point spread in the second half of {GAME}{LISTED}",
+    )
+
+
 def pm_markets(handler):
     client = PMClient(client=make_client(handler))
-    markets = run(client.list_all_markets())
-    return client, markets
+    return client, run(client.list_all_markets())
 
 
-def test_pm_parses_rules_outcomes_and_ids():
-    _, markets = pm_markets(lambda r: httpx.Response(200, json={"markets": [
-        pm_raw(resolutionSource="https://source.example"),
-    ]}))
-    market = markets[0]
+def split(raw):
+    return PMClient().to_markets(raw)
 
-    assert market.market_id == "101"
-    assert market.outcomes == ("Yes", "No")
-    assert market.yes_label == "", "plain Yes/No markets need no YES label"
-    assert "Resolves Yes if Y happens." in market.rules and "https://source.example" in market.rules
+
+def offset_of(request):
+    return int(parse_qs(urlparse(str(request.url)).query)["offset"][0])
+
+
+def test_pm_uses_the_us_exchange_and_sends_its_filters():
+    seen = []
+
+    def handler(request):
+        seen.append(request.url)
+        return httpx.Response(200, json={"markets": []})
+
+    pm_markets(handler)
+    query = parse_qs(urlparse(str(seen[0])).query)
+    assert seen[0].host == "gateway.polymarket.us" and seen[0].path == "/v1/markets"
+    assert query["closed"] == ["false"] and query["active"] == ["true"]
+    assert "endDateMin" in query and "endDateMax" in query
+
+
+def test_pm_plain_market_is_identified_by_its_slug():
+    (market,) = split(pm_raw("some-slug"))
+    assert (market.market_id, market.source_id, market.outcome_index) == ("some-slug", "some-slug", 0)
+    assert market.match_key == "Will Y happen?" and market.yes_label == ""
+    assert "settle to Yes if Y happens" in market.rules
     assert market.close_time.tzinfo is not None
 
 
-@pytest.mark.parametrize("raw, expected", [
-    ('["Yes", "No"]', ("Yes", "No")),
-    (["Over", "Under"], ("Over", "Under")),
-    ("not json", ()),
-    ('{"a": 1}', ()),
-])
-def test_pm_outcome_parsing(raw, expected):
-    assert PMClient.parse_outcomes(raw) == expected
-
-
 @pytest.mark.parametrize("overrides", [
-    {"closed": True},
-    {"archived": True},
-    {"active": False},
-    {"acceptingOrders": False},
-    {"volume24hr": 3},
-    {"liquidityNum": 100},
-    {"endDate": iso(500)},
-    {"endDate": None},
-    {"endDate": "garbage"},
-    {"question": ""},
+    {"closed": True}, {"archived": True}, {"hidden": True}, {"active": False},
+    {"status": "MARKET_STATUS_RESOLVED"}, {"bestBidQuote": None}, {"bestAskQuote": None},
+    {"endDate": iso(500)}, {"endDate": None}, {"endDate": "garbage"}, {"question": ""},
+    {"marketSides": []},
+    {"assetPriceTerms": {"marketType": "ASSET_PRICE_MARKET_TYPE_UP_DOWN"}},
 ])
 def test_pm_filters_out_unwanted_markets(overrides):
     _, markets = pm_markets(lambda r: httpx.Response(200, json={"markets": [pm_raw(**overrides)]}))
     assert markets == []
 
 
-def test_pm_liquidity_falls_back_to_the_string_field():
-    _, markets = pm_markets(lambda r: httpx.Response(200, json={"markets": [
-        pm_raw(liquidityNum=None, liquidity="2500.5"),
-    ]}))
-    assert len(markets) == 1
+def test_pm_pages_overlap_so_markets_that_shift_are_not_skipped():
+    total = [pm_raw(f"m{i}") for i in range(2300)]
 
-
-def test_pm_has_no_market_count_cap_and_follows_every_page():
     def handler(request):
-        cursor = parse_qs(urlparse(str(request.url)).query).get("after_cursor", ["0"])[0]
-        page = int(cursor)
-        markets = [pm_raw(page * 100 + i) for i in range(100)]
-        return httpx.Response(200, json={"markets": markets, "next_cursor": str(page + 1) if page < 59 else None})
+        offset = offset_of(request)
+        # One earlier market closes after the first page: every later one moves up a row.
+        rows = total if offset == 0 else total[1:]
+        return httpx.Response(200, json={"markets": rows[offset:offset + 500]})
 
     client, markets = pm_markets(handler)
-    assert len(markets) == 6000, "the old 5,000 cap is gone"
-    assert client.complete is True
-
-
-def test_pm_sends_server_side_filters():
-    seen = []
-
-    def handler(request):
-        seen.append(parse_qs(urlparse(str(request.url)).query))
-        return httpx.Response(200, json={"markets": []})
-
-    pm_markets(handler)
-    query = seen[0]
-    assert query["closed"] == ["false"]
-    assert query["liquidity_num_min"] == ["500"]
-    assert "end_date_min" in query and "end_date_max" in query
+    assert len(markets) == 2300 and client.complete is True
 
 
 def test_pm_skips_malformed_markets_and_returns_partial_on_failure(sleeps):
     def handler(request):
-        cursor = parse_qs(urlparse(str(request.url)).query).get("after_cursor", [""])[0]
-        if cursor == "":
-            return httpx.Response(200, json={"markets": [pm_raw(1), "garbage", pm_raw(2)], "next_cursor": "n"})
+        if offset_of(request) == 0:
+            return httpx.Response(200, json={"markets": ["garbage"] + [pm_raw(f"m{i}") for i in range(499)]})
         return httpx.Response(500)
 
     client, markets = pm_markets(handler)
-    assert sorted(m.market_id for m in markets) == ["1", "2"]
-    assert client.complete is False
-    assert client.skipped == 1
+    assert len(markets) == 499
+    assert client.complete is False and client.skipped == 1
+
+
+def test_pm_winner_market_gives_one_proposition_per_team():
+    long, short = split(moneyline())
+    assert (long.market_id, short.market_id) == ("aec-nfl-bal-cin", "aec-nfl-bal-cin:1")
+    assert (long.outcome_index, short.outcome_index) == (0, 1)
+    assert long.match_key == f"Baltimore Ravens wins {GAME}"
+    assert short.match_key == f"Cincinnati Bengals wins {GAME}"
+    assert short.source_id == "aec-nfl-bal-cin", "the engine subscribes to the bare slug"
+    assert "Here YES means: Cincinnati Bengals wins" in short.rules
+
+
+@pytest.mark.parametrize("line, side, team", [(-3.5, 0, "Baltimore Ravens"), (3.5, 1, "Cincinnati Bengals")])
+def test_pm_spread_is_the_side_that_gives_points(line, side, team):
+    (market,) = split(spread(line))
+    assert market.outcome_index == side
+    assert market.match_key == f"{team} wins by over 3.5 points in the second half of {GAME}"
+
+
+def test_pm_key_comes_from_the_rules_when_the_question_is_not_enough():
+    (market,) = split(pm_raw(question="Carnell Tate", title="Carnell Tate",
+                             description="This market will settle to Yes if Carnell Tate records 10 or more touchdowns in the 2026 season. Etc."))
+    assert market.match_key == "Carnell Tate records 10 or more touchdowns in the 2026 season"
+
+
+def test_pm_option_title_completes_the_question_and_names_yes():
+    (market,) = split(pm_raw(question="Salt Lake City Mayoral Election Winner", title="Luz Escamilla"))
+    assert market.match_key == "Salt Lake City Mayoral Election Winner - Luz Escamilla"
+    assert market.yes_label == "Luz Escamilla"
+
+
+def test_kalshi_game_title_is_replaced_by_the_rule_that_names_the_game():
+    _, (market,) = kalshi_markets(lambda r: httpx.Response(200, json={"markets": [kalshi_raw(
+        title="Miami (FL) wins", yes_sub_title="Miami (FL)",
+        rules_primary="If Miami (FL) wins the NC St. vs Miami (FL) men's college basketball game originally scheduled "
+                      "for Dec 29, 2026, then the market resolves to Yes.",
+    )]}))
+    assert market.match_key == ("Miami (FL) wins the NC St. vs Miami (FL) men's college basketball game "
+                                "originally scheduled for Dec 29, 2026")
 
 
 def test_clients_close_their_own_http_client(monkeypatch):
@@ -404,81 +448,3 @@ def test_clients_close_their_own_http_client(monkeypatch):
     run(PMClient().list_all_markets())
     run(KalshiClient().list_all_markets())
     assert len(closed) == 2
-
-
-# ----------------------------------------------------------------------
-# Multi-outcome Polymarket markets become one binary market per outcome
-# ----------------------------------------------------------------------
-def split(raw):
-    return PMClient().pm_clob_to_markets(raw)
-
-
-def pm_list(*raws):
-    client = PMClient(client=make_client(lambda r: httpx.Response(200, json={"markets": list(raws)})))
-    return run(client.list_all_markets())
-
-
-def test_yes_no_market_stays_a_single_binary_market():
-    (market,) = split(pm_raw(101))
-    assert market.market_id == "101" and market.source_id == "101" and market.outcome_index == 0
-    assert market.yes_label == ""
-
-
-def test_two_team_market_becomes_two_binary_markets():
-    a, b = split(pm_raw(55, question="Barnsley vs. Wolves", outcomes='["Wolves", "Barnsley"]'))
-
-    assert (a.market_id, b.market_id) == ("55:0", "55:1")
-    assert (a.source_id, b.source_id) == ("55", "55")
-    assert (a.outcome_index, b.outcome_index) == (0, 1)
-    assert (a.yes_label, b.yes_label) == ("Wolves", "Barnsley")
-    assert a.match_key == "Barnsley vs. Wolves - Wolves"
-    assert b.match_key == "Barnsley vs. Wolves - Barnsley"
-    assert a.outcomes == ("Wolves", "Barnsley") and b.outcomes == ("Barnsley", "Wolves")
-    assert 'YES when the outcome "Barnsley" wins' in b.rules
-    assert "Resolves Yes if Y happens." in b.rules, "the original rules are kept"
-
-
-def test_virtual_markets_inherit_timing_and_never_collide():
-    markets = pm_list(
-        pm_raw(1, question="A vs. B", outcomes='["A", "B"]'),
-        pm_raw(2, question="C vs. D", outcomes='["C", "D"]'),
-        pm_raw(3),
-    )
-    ids = [m.market_id for m in markets]
-    assert sorted(ids) == ["1:0", "1:1", "2:0", "2:1", "3"]
-    assert len({m.close_time for m in markets if m.source_id == "1"}) == 1
-
-
-def test_filters_apply_before_splitting():
-    assert pm_list(pm_raw(1, outcomes='["A", "B"]', volume24hr=1)) == []
-    assert pm_list(pm_raw(1, outcomes='["A", "B"]', endDate=iso(900))) == []
-
-
-@pytest.mark.parametrize("outcomes", ['["Only"]', "garbage"])
-def test_markets_without_two_labelled_outcomes_are_skipped(outcomes):
-    assert split(pm_raw(1, outcomes=outcomes)) == []
-
-
-def test_more_than_two_outcomes_split_into_one_market_each():
-    markets = split(pm_raw(9, question="Who wins?", outcomes='["A", "B", "C"]'))
-    assert [m.yes_label for m in markets] == ["A", "B", "C"]
-    assert all(m.outcomes[1] == "Any other outcome" for m in markets)
-
-
-def test_group_option_label_is_kept_in_the_split_title():
-    a, _ = split(pm_raw(7, question="Spread: Jaguars (-2.5)", groupItemTitle="Spread -2.5", outcomes='["Jaguars", "Eagles"]'))
-    assert a.match_key == "Spread: Jaguars (-2.5) - Spread -2.5 - Jaguars"
-
-
-def test_over_under_direction_is_attached_to_the_number():
-    over, under = split(pm_raw(3, question="Golden Knights vs. Kraken: O/U 5.5", outcomes='["Over", "Under"]'))
-
-    assert over.match_key == "Golden Knights vs. Kraken: Over 5.5"
-    assert under.match_key == "Golden Knights vs. Kraken: Under 5.5"
-    assert (5.5, "gt") in te.extract_numeric_thresholds(over.match_key)
-    assert (5.5, "lt") in te.extract_numeric_thresholds(under.match_key)
-
-
-def test_over_under_without_an_ou_token_falls_back_to_a_suffix():
-    over, _ = split(pm_raw(3, question="Total goals in the match", outcomes='["Over", "Under"]'))
-    assert over.match_key == "Total goals in the match - Over"

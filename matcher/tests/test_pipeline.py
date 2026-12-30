@@ -1,4 +1,5 @@
 """generate_pairs.match() end to end with fake clients: stage wiring, early stop, checkpoints, reports, cached reruns."""
+import asyncio
 import json
 from datetime import datetime
 from pathlib import Path
@@ -33,6 +34,19 @@ def test_pair_is_confirmed_only_after_both_stages(monkeypatch):
     assert pair.stage1_reason == "stage one says so" and pair.stage2_reasons == ["rules agree"]
     assert pair.k_rules == "kalshi rules" and pair.pm_rules == "polymarket rules"
     assert pair.pm_outcomes == ("Yes", "No")
+
+
+def test_standard_game_bets_are_confirmed_without_the_model(monkeypatch):
+    game = "professional football game scheduled for January 3, 2027"
+    kalshi = [raw("kalshi", "K1", f"Dallas wins the New York G vs Dallas {game}")]
+    pm = [raw("polymarket", "P0", f"NY Giants wins the NY Giants vs DAL Cowboys {game}"),
+          raw("polymarket", "P1", f"Dallas Cowboys wins the NY Giants vs DAL Cowboys {game}")]
+    verifier = ScriptedVerifier(stage1=False)
+    result = run_match(monkeypatch, verifier, kalshi, pm)
+
+    assert keys(result) == [("K1", "P1")] and verifier.stage1_calls == []
+    assert result.confirmed_by_rule == 1
+    assert main_module.pair_to_dict(result.confirmed[0])["confirmed_by"] == "rule"
 
 
 def test_stage2_rejection_blocks_the_match_and_is_remembered(monkeypatch):
@@ -161,6 +175,22 @@ def test_checkpoint_appends_one_json_line_per_pair(tmp_path, monkeypatch):
     record = json.loads(lines[0])
     assert record["kalshi_id"].startswith("K") and "confirmed_after_seconds" in record
     assert record["polymarket_source_id"]
+
+
+def test_output_file_is_written_during_and_after_a_run(tmp_path, monkeypatch):
+    out, seen = tmp_path / "markets.json", []
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(main_module, "OUTPUT_EVERY_SECONDS", 0)
+    monkeypatch.setattr(main_module.signal, "signal", lambda *a: None)
+
+    async def fake_match(max_matches=None, on_confirm=None):
+        on_confirm(make_pair(), 1.0)
+        seen.append(json.loads(out.read_text())["Complete"])
+        return generate_pairs.MatchResult(kalshi_matches=[make_pair()])
+
+    monkeypatch.setattr(main_module, "match", fake_match)
+    asyncio.run(main_module.main(LogLevel.OFF, output_path=str(out)))
+    assert seen == [False] and json.loads(out.read_text())["Complete"] is True
 
 
 def test_checkpoint_survives_an_interrupted_run(tmp_path, monkeypatch):

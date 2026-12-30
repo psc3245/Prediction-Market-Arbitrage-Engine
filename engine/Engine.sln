@@ -4,7 +4,7 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "CLI", "src\CLI\CLI.csproj",
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Core", "src\Core\Core.csproj", "{D7DF7707-CF11-4D62-9094-AFD53AEA4C3D}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Clients", "src\Clients\Clients.csproj", "{51F99FF6-3630-47C9-8AB0-C1251A2548AE}"
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Orderbook", "src\Orderbook\Orderbook.csproj", "{51F99FF6-3630-47C9-8AB0-C1251A2548AE}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "CoreTests", "tests\CoreTests\CoreTests.csproj", "{C44C4B63-EDA9-483B-BFFF-0F915E3A5CE1}"
 EndProject

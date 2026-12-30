@@ -6,6 +6,7 @@ import re
 import time
 import httpx
 import util.constants as constants
+import util.games as games
 import util.text_extraction as text_extraction
 import util.verdict_cache as verdict_cache
 from util.log import log, LogLevel
@@ -46,6 +47,8 @@ class CandidatePair:
     stage2_reasons: list[str] = field(default_factory=list)
     # Fine print that differs between the two markets but does not make them different bets.
     stage2_risks: list[str] = field(default_factory=list)
+    # Set when every fact of a standard game bet is identical, so no model is asked.
+    rule_reason: str | None = None
 
 
 def deadlines_match(before_or_after1, d1, before_or_after2, d2) -> bool:
@@ -91,6 +94,16 @@ def same_deadline_window(deadline1, deadline2) -> bool:
     return same_kind and deadlines_match(q1, deadline1[1], q2, deadline2[1])
 
 
+# "between 5 and 10", "$50,000 to 50,249.99", "16-25 points"; not a date ("Jan 1-7") or a season ("2026-27").
+_NUMBER_RANGE = re.compile(
+    r"\bbetween \$?\d(?!\d* (?:and|to) \w*[a-z]{3})|\$[\d,.]+[kmb]? ?(?:to|-|\u2013) ?\$?\d"
+    r"|\b\d{1,3}(?:,\d{3})*(?:\.\d+)?%? to \d"
+    r"|(?<!jan )(?<!feb )(?<!mar )(?<!apr )(?<!may )(?<!jun )(?<!jul )(?<!aug )(?<!sep )(?<!oct )(?<!nov )(?<!dec )"
+    r"\b\d{1,3}-\d{1,3}\b",
+    re.IGNORECASE,
+)
+
+
 class CandidatePairGenerator:
 
     def __init__(self, nlp):
@@ -106,6 +119,20 @@ class CandidatePairGenerator:
         Returns a CandidatePair when the pair should go to the LLM, else None
         (recording the reason in self.reject_reasons).
         """
+        # Two price markets on the same day can settle hours apart.
+        for priced, other in ((pm.market, k.market), (k.market, pm.market)):
+            if priced.settles_at and other.close_time:
+                gap = abs((priced.settles_at - other.close_time).total_seconds())
+                if gap > constants.SETTLEMENT_TOLERANCE_SECONDS:
+                    self.reject_reasons["settlement_time_mismatch"] += 1
+                    return None
+
+        if pm.game or k.game:
+            game_reason = games.compare_games(pm.game, k.game)
+            if game_reason:
+                self.reject_reasons[game_reason] += 1
+                return None
+
         pm_b_or_a, pm_deadline = (pm.deadline[0], pm.deadline[1]) if pm.deadline else (None, None)
         k_b_or_a, k_deadline = (k.deadline[0], k.deadline[1]) if k.deadline else (None, None)
 
@@ -129,6 +156,13 @@ class CandidatePairGenerator:
         )
         if numeric_reason:
             self.reject_reasons[numeric_reason] += 1
+            return None
+
+        # "$46,500 or above" is not "$46,500 to $46,749.99", though they share a number.
+        if pm.numeric_thresholds and bool(_NUMBER_RANGE.search(pm.market.match_key)) != bool(
+            _NUMBER_RANGE.search(k.market.match_key)
+        ):
+            self.reject_reasons["range_vs_threshold"] += 1
             return None
 
         pm_teams = pm.professional_matchup
@@ -159,7 +193,7 @@ class CandidatePairGenerator:
         k_label = text_extraction.normalize_text(k.market.yes_label)
         same_option = bool(pm_label) and pm_label == k_label and len(shared_words) >= 1
 
-        if not (enough_overlap or strong_keyword_overlap or weak_keyword_overlap or same_matchup or same_option):
+        if not (enough_overlap or strong_keyword_overlap or weak_keyword_overlap or same_matchup or same_option or pm.game):
             self.reject_reasons["no_entity_or_keyword_overlap"] += 1
             return None
 
@@ -187,6 +221,7 @@ class CandidatePairGenerator:
             pm_source_id=pm.market.source_id or pm.market.market_id,
             k_source_id=k.market.source_id or k.market.market_id,
             pm_outcome_index=pm.market.outcome_index,
+            rule_reason=games.same_standard_bet(pm.game, k.game),
         )
 
 

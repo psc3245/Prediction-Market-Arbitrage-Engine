@@ -35,6 +35,10 @@ class MatchResult:
         return self.kalshi_matches + self.pm_matches
 
     @property
+    def confirmed_by_rule(self) -> int:
+        return sum(1 for pair in self.confirmed if pair.rule_reason)
+
+    @property
     def llm_calls(self) -> int:
         return sum(self.llm_outcomes.values())
 
@@ -105,14 +109,14 @@ def _run_pass(label, sources, lookup_table, generator, verifier,
             if pair_key in rejected_pairs:
                 continue
 
-            verdict = verifier.llm_check_pair(pair)
+            verdict = True if pair.rule_reason else verifier.llm_check_pair(pair)
 
             if verdict is True:
-                pair.stage1_reason = getattr(verifier, "last_reason", None)
+                pair.stage1_reason = pair.rule_reason or getattr(verifier, "last_reason", None)
 
                 # Second, stricter check with the full resolution rules.
                 verify_with_rules = getattr(verifier, "verify_with_rules", None)
-                if verify_with_rules is not None:
+                if verify_with_rules is not None and not pair.rule_reason:
                     stage2 = verify_with_rules(pair)
                     if stage2 is not True:
                         if stage2 is False:
@@ -206,6 +210,10 @@ async def match(max_matches: int | None = None, on_confirm: Callable | None = No
     for market in kalshi_processed + pm_processed:
         lookup_table.add(market)
 
+    # Games first: they expire soonest.
+    kalshi_processed.sort(key=lambda m: m.game is None)
+    pm_processed.sort(key=lambda m: m.game is None)
+
     log(
         LogLevel.HIGH,
         f"[match] lookup table sizes | "
@@ -218,6 +226,19 @@ async def match(max_matches: int | None = None, on_confirm: Callable | None = No
     kalshi_matched_ids = set()
     pm_matched_ids = set()
     rejected_pairs = set()
+
+    # Everything that can be confirmed without the model comes before its first (slow) question.
+    # Its own generator, so that these comparisons are not counted twice in reject_reasons.
+    by_rule = CandidatePairGenerator(nlp)
+
+    def rule_only(source, candidate):
+        pair = by_rule.evaluate(pm=candidate, k=source)
+        return pair if pair and pair.rule_reason else None
+
+    rule_matches, _, _ = _run_pass(
+        "rules", [m for m in kalshi_processed if m.game], lookup_table, by_rule, verifier,
+        kalshi_matched_ids, pm_matched_ids, rule_only, rejected_pairs, run,
+    )
 
     kalshi_matches, potential_k, candidates_k = _run_pass(
         "kalshi", kalshi_processed, lookup_table, generator, verifier,
@@ -234,7 +255,7 @@ async def match(max_matches: int | None = None, on_confirm: Callable | None = No
     )
 
     return MatchResult(
-        kalshi_matches=kalshi_matches,
+        kalshi_matches=rule_matches + kalshi_matches,
         pm_matches=pm_matches,
         kalshi_fetched=len(kalshi),
         pm_fetched=len(pm),

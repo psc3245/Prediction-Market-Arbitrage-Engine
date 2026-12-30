@@ -1,4 +1,6 @@
+# pip install -r requirements.txt   (Python 3.12)
 httpx>=0.28
-spacy>=3.8
+spacy>=3.8,<3.9
 pytest>=9.0
-# spaCy model (not on PyPI): python -m spacy download en_core_web_lg
+# The spaCy language model is not on PyPI. It must match spaCy's minor version.
+en_core_web_lg @ https://github.com/explosion/spacy-models/releases/download/en_core_web_lg-3.8.0/en_core_web_lg-3.8.0-py3-none-any.whl

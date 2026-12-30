@@ -40,11 +40,12 @@ class Market:
     yes_label: str = ""
     # All outcome labels, e.g. ("Yes", "No") or ("Lakers", "Celtics").
     outcomes: tuple[str, ...] = ()
-    # The platform's own market id, and which of its outcomes this market's YES
-    # is. They differ from market_id / 0 only for virtual markets split out of a
-    # multi-outcome market (market_id is then "<source_id>:<outcome_index>").
+    # The id the platform trades under, and which side of it this market's YES is:
+    # 0 = buying it (long), 1 = selling it (short; market_id is then "<source_id>:1").
     source_id: str = ""
     outcome_index: int = 0
+    # Exact instant a price market is measured, when the platform states one.
+    settles_at: datetime | None = None
 
 
 class FetchError(Exception):

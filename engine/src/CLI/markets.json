@@ -1,0 +1,8 @@
+{
+  "Markets": [
+    { "Kalshi": "KXNBA-27-BOS", "Polymarket": "tec-nba-champ-2027-06-18-w-bos" },
+    { "Kalshi": "KXNBA-27-SAS", "Polymarket": "tec-nba-champ-2027-06-18-w-sas" },
+    { "Kalshi": "KXNBA-27-MIN", "Polymarket": "tec-nba-champ-2027-06-18-w-min" },
+    { "Kalshi": "KXNBA-27-PHI", "Polymarket": "tec-nba-champ-2027-06-18-w-phi" }
+  ]
+}

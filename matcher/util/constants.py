@@ -2,6 +2,9 @@
 # (an event on that day resolves one market and not the other).
 TOLERANCE_DAYS = 0
 
+# How far apart a price market's measuring time and the other market's close may be.
+SETTLEMENT_TOLERANCE_SECONDS = 300
+
 MIN_ENTITY_LENGTH = 2
 
 NOISE_WORDS = {
