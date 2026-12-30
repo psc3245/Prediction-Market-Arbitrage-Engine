@@ -1,20 +1,30 @@
 ﻿using Microsoft.Extensions.Configuration;
 using Orderbook.Kalshi;
+using Orderbook.Polymarket;
+using System.Threading.Tasks;
 
 var config = new ConfigurationBuilder()
     .AddUserSecrets<Program>()
     .Build();
 
-KalshiBookUpdateSink sink = new KalshiBookUpdateSink();
+KalshiBookUpdateSink kalshiSink = new KalshiBookUpdateSink();
 
-KalshiClient kalshi = new KalshiClient(config["Kalshi:ApiKeyId"], config["Kalshi:ApiPrivateKey"], sink);
+KalshiClient kalshi = new KalshiClient(config["Kalshi:ApiKeyId"], config["Kalshi:ApiPrivateKey"], kalshiSink);
 
-List<string> tickers = await kalshi.GetAllMarketsAsync();
+List<string> kalshiTickers = await kalshi.GetAllMarketsAsync();
 
-CancellationToken ct = new CancellationToken();
+CancellationToken kalshiCt = new CancellationToken();
 
-await kalshi.ConnectAndUpdateOrderbook(tickers, ct);
 
-while (true) {
-    continue;
-}
+PolymarketBookUpdateSink pmSink = new PolymarketBookUpdateSink();
+
+PolymarketClient polymarket = new PolymarketClient(config["Polymarket:ApiKeyId"], config["Polymarket:ApiPrivateKey"], pmSink);
+
+List<string> pmTickers = await polymarket.GetAllMarketsAsync();
+
+CancellationToken pmCt = new CancellationToken();
+
+Task pmAwait = polymarket.ConnectAndUpdateOrderbook(pmTickers, pmCt);
+Task kalshiAwait = kalshi.ConnectAndUpdateOrderbook(kalshiTickers, kalshiCt);
+
+await Task.WhenAll(kalshiAwait, pmAwait);

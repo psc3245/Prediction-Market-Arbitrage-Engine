@@ -1,38 +1,43 @@
 using Core;
-using Orderbook.Kalshi.WebSockets;
 
 namespace Orderbook.Kalshi;
 
 public class KalshiBookUpdateSink : IBookUpdateSink
 {
-    private Dictionary<string, Core.Orderbook> _orderbooks;
-    public KalshiBookUpdateSink()
-    {
-        _orderbooks = new Dictionary<string, Core.Orderbook>();
-    }
+    private readonly Dictionary<string, Core.Orderbook> _orderbooks = new();
 
     public void RegisterBook(string ticker)
     {
-        Core.Orderbook orderbook = new Core.Orderbook(ticker);
-        _orderbooks.Add(ticker, orderbook);
+        _orderbooks.TryAdd(ticker, new Core.Orderbook(ticker));
     }
 
     public void RegisterBook(Core.Orderbook orderbook)
     {
-        _orderbooks.Add(orderbook.Ticker, orderbook);
+        _orderbooks.TryAdd(orderbook.Ticker, orderbook);
     }
 
-    public void ProcessSnapshot(OrderbookSnapshot dataA)
+    public void ProcessSnapshot(OrderbookSnapshot snapshot)
     {
-        Core.Orderbook orderbook = _orderbooks[dataA.Ticker];
-        orderbook.ProcessBookSnapshot(dataA);
-        var totalCount = dataA.YesDollars?.Count +  dataA.NoDollars?.Count;
-        Console.WriteLine($"Received {dataA.Ticker}: {totalCount} orders");
+        if (!_orderbooks.TryGetValue(snapshot.Ticker, out var orderbook))
+        {
+            Console.WriteLine($"Warning: Received snapshot for unregistered ticker {snapshot.Ticker}");
+            return;
+        }
+
+        orderbook.ProcessBookSnapshot(snapshot);
+        var bidCount = snapshot.Bids?.Count ?? 0;
+        var askCount = snapshot.Asks?.Count ?? 0;
+        Console.WriteLine($"Received {snapshot.Ticker}: {bidCount} bids, {askCount} asks ({bidCount + askCount} total)");
     }
 
-    public void ProcessDelta(OrderbookDelta dataA)
+    public void ProcessDelta(OrderbookDelta delta)
     {
-        Core.Orderbook orderbook = _orderbooks[dataA.Ticker];
-        orderbook.ProcessBookDelta(dataA);
+        if (!_orderbooks.TryGetValue(delta.Ticker, out var orderbook))
+        {
+            Console.WriteLine($"Warning: Received delta for unregistered ticker {delta.Ticker}");
+            return;
+        }
+
+        orderbook.ProcessBookDelta(delta);
     }
 }

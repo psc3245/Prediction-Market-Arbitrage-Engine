@@ -1,8 +1,7 @@
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Nodes;
-using Core.Responses;
+using Core;
 using Orderbook.Kalshi.WebSockets;
 using Org.BouncyCastle.Crypto.Parameters;
 using Org.BouncyCastle.Crypto.Signers;
@@ -15,10 +14,10 @@ public class KalshiClient
     private HttpClient _httpClient;
     private ClientWebSocket _clientWebSocket;
     private KalshiService _kalshiService;
-    private KalshiBookUpdateSink _bookUpdateSink;
+    private IBookUpdateSink _bookUpdateSink;
     private string _kalshiApiKeyId;
     private string _kalshiPrivateKey;
-    public KalshiClient(string kalshiApiKeyId, string kalshiPrivateKey, KalshiBookUpdateSink bookUpdateSink)
+    public KalshiClient(string kalshiApiKeyId, string kalshiPrivateKey, IBookUpdateSink bookUpdateSink)
     {
         this._httpClient = new HttpClient();
         this._bookUpdateSink =  bookUpdateSink;
@@ -33,7 +32,7 @@ public class KalshiClient
 
     public async Task<List<string>> GetAllMarketsAsync()
     {
-        var url = "https://external-api-read.kalshi.com/trade-api/v2/markets?limit=10&status=open&mve_filter=exclude";
+        var url = "https://external-api-read.kalshi.com/trade-api/v2/markets?limit=100&status=open&mve_filter=exclude";
         using var response = await this._httpClient.GetAsync(url);
         response.EnsureSuccessStatusCode();
 
@@ -46,26 +45,6 @@ public class KalshiClient
             tickers.Add(market.Ticker);
         }
         return tickers;
-    }
-    public async Task<KalshiBookResponse?> GetOrdersByTickerAsync(string ticker)
-    {
-        var url = ConstructOrderbookUrlFromTicker(ticker);
-        try
-        {
-            using HttpResponseMessage response = await _httpClient.GetAsync(url);
-            response.EnsureSuccessStatusCode();
-
-            var json = await response.Content.ReadAsStringAsync();
-            Console.WriteLine(json);
-            return JsonSerializer.Deserialize<KalshiBookResponse>(json);
-
-        }
-        catch (HttpRequestException e)
-        {
-            Console.WriteLine("\nException Caught!");
-            Console.WriteLine("Message :{0} ", e.Message);
-            return null;
-        } 
     }
 
     public void RegisterBooks(List<string> tickers)
@@ -141,35 +120,49 @@ public class KalshiClient
     {
         var buffer = new byte[4096];
 
-        // Keep listening until the token is canceled or the server closes the connection
         while (!token.IsCancellationRequested && ws.State == WebSocketState.Open)
         {
-            // This awaits until a message arrives OR 'token' is canceled
-            ValueWebSocketReceiveResult result = await ws.ReceiveAsync(buffer.AsMemory(), token);
+            using var ms = new MemoryStream();
+            ValueWebSocketReceiveResult result;
 
-            if (result.MessageType == WebSocketMessageType.Close)
+            // Read all frames until the full JSON message has arrived
+            do
             {
-                Console.WriteLine("Server requested close.");
-                break;
-            }
+                result = await ws.ReceiveAsync(buffer.AsMemory(), token);
 
-            string message = Encoding.UTF8.GetString(buffer, 0, result.Count);
-            var parsed = JsonSerializer.Deserialize<KalshiOrderbookResponseJson<JsonElement>>(message);
-            if (parsed != null)
-            {
-                switch (parsed.Type)
+                if (result.MessageType == WebSocketMessageType.Close)
                 {
-                    case "orderbook_snapshot":
-                        var dataA = parsed.Message.Deserialize<KalshiOrderbookSnapshotMsg>();
+                    Console.WriteLine("Server requested close.");
+                    return;
+                }
+
+                ms.Write(buffer, 0, result.Count);
+            } while (!result.EndOfMessage);
+
+            string message = Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+            var parsed = JsonSerializer.Deserialize<KalshiOrderbookResponseJson<JsonElement>>(message);
+
+            if (parsed is null) continue;
+
+            switch (parsed.Type)
+            {
+                case "orderbook_snapshot":
+                    var dataA = parsed.Message.Deserialize<KalshiOrderbookSnapshotMsg>();
+                    if (dataA is not null)
+                    {
                         var snapshot = _kalshiService.KalshiOrderbookSnapshotMap(dataA);
                         _bookUpdateSink.ProcessSnapshot(snapshot);
-                        break;
-                    case "orderbook_delta":
-                        var dataB = parsed.Message.Deserialize<KalshiOrderbookDeltaMsg>();
+                    }
+                    break;
+
+                case "orderbook_delta":
+                    var dataB = parsed.Message.Deserialize<KalshiOrderbookDeltaMsg>();
+                    if (dataB is not null)
+                    {
                         var delta = _kalshiService.KalshiOrderbookDeltaMap(dataB);
                         _bookUpdateSink.ProcessDelta(delta);
-                        break;
-                }
+                    }
+                    break;
             }
         }
     }

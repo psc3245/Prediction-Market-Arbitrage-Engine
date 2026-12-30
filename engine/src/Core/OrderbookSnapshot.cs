@@ -1,25 +1,24 @@
-using System.Text.Json.Serialization;
-
 namespace Core;
 
 public class OrderbookSnapshot
 {
     public string Ticker { get; set; }
-    
-    public string MarketId { get; set; }
-    
-    public long Clock { get; set; }
-    
-    public List<List<String>> YesDollars { get; set; }
-    
-    public List<List<String>> NoDollars { get; set; }
+    public string? MarketId { get; set; }
+    public long? Clock { get; set; } // Nullable since Polymarket doesn't use Kalshi's clock
+    public List<Order> Bids { get; set; } = new();
+    public List<Order> Asks { get; set; } = new();
 
-    public OrderbookSnapshot(string ticker = null, string marketId = null, long clock = default, List<List<string>> yesDollars = null, List<List<string>> noDollars = null)
+    public OrderbookSnapshot(
+        string ticker = "",
+        string? marketId = null,
+        long? clock = null,
+        List<Order>? bids = null,
+        List<Order>? asks = null)
     {
         Ticker = ticker;
         MarketId = marketId;
         Clock = clock;
-        YesDollars = yesDollars;
-        NoDollars = noDollars;
+        Bids = bids ?? new();
+        Asks = asks ?? new();
     }
 }

@@ -4,126 +4,111 @@ public class Orderbook
 {
     public Guid Id { get; set; }
     public string Ticker { get; set; }
-    public SortedDictionary<decimal, Order> _yesOrders = new ();
-    public SortedDictionary<decimal, Order> _noOrders = new ();
-    
+
+    // Bids: highest price first (best bid at .First())
+    private readonly SortedDictionary<decimal, Order> _bids =
+        new(Comparer<decimal>.Create((a, b) => b.CompareTo(a)));
+
+    // Asks: lowest price first (best ask at .First())
+    private readonly SortedDictionary<decimal, Order> _asks = new();
 
     public Orderbook(string ticker)
     {
-        this.Ticker = ticker;
-        this.Id = new Guid();
+        Ticker = ticker;
+        Id = Guid.NewGuid();
     }
+
+    public Order? BestBid => _bids.Count > 0 ? _bids.First().Value : null;
+    public Order? BestAsk => _asks.Count > 0 ? _asks.First().Value : null;
 
     public void ProcessBookSnapshot(OrderbookSnapshot snapshot)
     {
-        if (snapshot.YesDollars?.Count > 0)
+        _bids.Clear();
+        if (snapshot.Bids is not null)
         {
-            _yesOrders.Clear();
-            foreach (var orderList in snapshot.YesDollars)
+            foreach (var order in snapshot.Bids)
             {
-                try
-                {
-                    decimal.TryParse(orderList[0], out var price);
-                    decimal.TryParse(orderList[1], out var shares);
-                    _yesOrders.Add(price, new Order(price, shares));
-                }
-                catch (Exception e)
-                {
-                    Console.WriteLine("\nException Caught!");
-                    Console.WriteLine("Message :{0} ", e.Message);
-                }
+                if (order.ShareQuantity > 0)
+                    _bids[order.SharePrice] = order;
             }
         }
-        else
+
+        _asks.Clear();
+        if (snapshot.Asks is not null)
         {
-            Console.WriteLine("No Yes Dollars Book");
-        }
-        
-        if (snapshot.NoDollars?.Count > 0) { 
-            _noOrders.Clear();
-            foreach (var orderList in snapshot.NoDollars)
+            foreach (var order in snapshot.Asks)
             {
-                try
-                {
-                    decimal.TryParse(orderList[0], out var price);
-                    decimal.TryParse(orderList[1], out var shares);
-                    _noOrders.Add(price, new Order(price, shares));
-                }
-                catch (Exception e)
-                {
-                    Console.WriteLine("\nException Caught!");
-                    Console.WriteLine("Message :{0} ", e.Message);
-                }
-                
+                if (order.ShareQuantity > 0)
+                    _asks[order.SharePrice] = order;
             }
-        }
-        else
-        {
-            Console.WriteLine("No No Dollars Book");
         }
     }
 
     public void ProcessBookDelta(OrderbookDelta delta)
     {
-        var price = decimal.TryParse(delta.Price, out var p);
-        var fpDelta = decimal.TryParse(delta.FpDelta, out var fp);
-        if (!price || !fpDelta)
-        {
-            throw new Exception("Price and FpDelta are both null");
-        }
-        switch (delta.Side)
-        {
-            case "yes":
-                _yesOrders.TryGetValue(p, out var yes);
-                if (yes is null) _yesOrders.Add(p, new Order(p, fp));
-                else _yesOrders[p].ShareQuantity += fp;
-                break;
-            case "no":
-                _noOrders.TryGetValue(p, out var no);
-                if (no is null) _noOrders.Add(p, new Order(p, fp));
-                else _noOrders[p].ShareQuantity += fp;
-                break;
-        }
-        Console.WriteLine("Updated orderbook {0} for price {1}", delta.Ticker, delta.Price);
-    }
+        var book = delta.Side == BookSide.Bid ? _bids : _asks;
 
-    public SortedDictionary<decimal, Order> GetYesOrders()
-    {
-        return _yesOrders;
-    } 
-    
-    public SortedDictionary<decimal, Order> GetNoOrders()
-    {
-        return _noOrders;
-    } 
-
-    public void PrintBook()
-    {
-        if (_yesOrders.Count == 0)
+        if (delta.IsAbsoluteSize)
         {
-            Console.WriteLine("No yes orders found for ticker " + Ticker);
-            Console.WriteLine();
+            // Polymarket: overwrite or remove level
+            if (delta.Size <= 0)
+                book.Remove(delta.Price);
+            else
+                book[delta.Price] = new Order(delta.Price, delta.Size);
         }
         else
         {
-            foreach (var order in _yesOrders)
+            // Kalshi: apply relative delta and remove if depleted
+            if (book.TryGetValue(delta.Price, out var existing))
             {
-                Console.WriteLine("{0} shares available at {1} $", order.Value, order.Key);
+                existing.ShareQuantity += delta.Size;
+                if (existing.ShareQuantity <= 0)
+                    book.Remove(delta.Price);
+            }
+            else if (delta.Size > 0)
+            {
+                book[delta.Price] = new Order(delta.Price, delta.Size);
+            }
+        }
+
+        Console.WriteLine("Updated {0} {1} @ ${2:0.0000} (size: {3})",
+            delta.Ticker, delta.Side, delta.Price, delta.Size);
+    }
+
+    public IReadOnlyDictionary<decimal, Order> GetBids() => _bids;
+    public IReadOnlyDictionary<decimal, Order> GetAsks() => _asks;
+
+    public void PrintBook()
+    {
+        Console.WriteLine($"=== {Ticker} (YES Book) ===");
+
+        Console.WriteLine("-- ASKS (lowest first) --");
+        if (_asks.Count == 0)
+        {
+            Console.WriteLine("No asks found for ticker " + Ticker);
+        }
+        else
+        {
+            foreach (var (_, order) in _asks)
+            {
+                Console.WriteLine($"{order.ShareQuantity} shares available at ${order.SharePrice:0.0000}");
             }
         }
 
         Console.WriteLine();
-        if (_noOrders.Count == 0)
+        Console.WriteLine("-- BIDS (highest first) --");
+        if (_bids.Count == 0)
         {
-            Console.WriteLine("No yes orders found for ticker " + Ticker);
-            Console.WriteLine();
+            Console.WriteLine("No bids found for ticker " + Ticker);
         }
         else
         {
-            foreach (var order in _noOrders)
+            foreach (var (_, order) in _bids)
             {
-                Console.WriteLine("{0} shares available at {1} $", order.Value, order.Key);
+                Console.WriteLine($"{order.ShareQuantity} shares available at ${order.SharePrice:0.0000}");
             }
         }
+
+        Console.WriteLine();
     }
 }
