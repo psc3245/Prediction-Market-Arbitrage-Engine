@@ -2,11 +2,11 @@ namespace Core;
 
 public interface IBookUpdateSink
 {
-    public void RegisterBook(string ticker);
-    
     public void RegisterBook(Orderbook orderbook);
 
-    public void ProcessSnapshot(OrderbookSnapshot BookSnapshot);
+    public void ProcessSnapshot(OrderbookSnapshot snapshot);
     
-    public void ProcessDelta(OrderbookDelta BookDelta);
+    public void ProcessDelta(OrderbookDelta delta);
+    
+    public void MarkAllStale(Platform platform);
 }

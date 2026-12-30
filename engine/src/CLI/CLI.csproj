@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
     <ItemGroup>
         <ProjectReference Include="..\Core\Core.csproj" />
@@ -9,9 +9,13 @@
       <PackageReference Include="Microsoft.Extensions.Configuration.UserSecrets" Version="11.0.1" />
     </ItemGroup>
     
+    <ItemGroup>
+      <None Update="markets.json" CopyToOutputDirectory="PreserveNewest" />
+    </ItemGroup>
+
     <PropertyGroup>
         <OutputType>Exe</OutputType>
-        <TargetFramework>net8.0</TargetFramework>
+        <TargetFramework>net10.0</TargetFramework>
         <ImplicitUsings>enable</ImplicitUsings>
         <Nullable>enable</Nullable>
       <UserSecretsId>32ac4310-ae6a-41e8-9436-0aad2a43a8a3</UserSecretsId>

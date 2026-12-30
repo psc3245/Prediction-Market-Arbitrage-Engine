@@ -10,69 +10,82 @@ public class KalshiService
     {
     }
 
-    public OrderbookSnapshot KalshiOrderbookSnapshotMap(KalshiOrderbookSnapshotMsg snapshot)
+    public OrderbookSnapshot KalshiOrderbookSnapshotMap(KalshiOrderbookSnapshotMsg snapshot, long? sendingTimestampMs, DateTimeOffset receivedTime)
     {
-        var bids = new List<Order>();
-        if (snapshot.YesDollars is not null)
-        {
-            foreach (var level in snapshot.YesDollars)
-            {
-                if (level.Count >= 2 &&
-                    decimal.TryParse(level[0], NumberStyles.Number, CultureInfo.InvariantCulture, out var price) &&
-                    decimal.TryParse(level[1], NumberStyles.Number, CultureInfo.InvariantCulture, out var shares) &&
-                    shares > 0)
-                {
-                    bids.Add(new Order(price, shares));
-                }
-            }
-        }
+        var bids = MapLevels(snapshot.Ticker, snapshot.YesDollars);
 
-        var asks = new List<Order>();
-        if (snapshot.NoDollars is not null)
-        {
-            foreach (var level in snapshot.NoDollars)
-            {
-                if (level.Count >= 2 &&
-                    decimal.TryParse(level[0], NumberStyles.Number, CultureInfo.InvariantCulture, out var noPrice) &&
-                    decimal.TryParse(level[1], NumberStyles.Number, CultureInfo.InvariantCulture, out var shares) &&
-                    shares > 0)
-                {
-                    // NO bid at $0.30 == YES ask at $0.70
-                    asks.Add(new Order(1.0m - noPrice, shares));
-                }
-            }
-        }
+        // We subscribe with use_yes_price, so NO levels already arrive as YES prices
+        var asks = MapLevels(snapshot.Ticker, snapshot.NoDollars);
 
-        return new OrderbookSnapshot
+        return new OrderbookSnapshot(Platform.KALSHI, snapshot.Ticker)
         {
-            Ticker = snapshot.Ticker,
             MarketId = snapshot.MarketId,
             Clock = snapshot.Clock,
             Bids = bids,
-            Asks = asks
+            Asks = asks,
+            VenueTime = ToTime(sendingTimestampMs), // Snapshots only have the time Kalshi sent them
+            ReceivedTime = receivedTime
         };
     }
 
-    public OrderbookDelta KalshiOrderbookDeltaMap(KalshiOrderbookDeltaMsg delta)
+    // Throws on a bad level, since skipping it would leave a hole in the book
+    private List<Order> MapLevels(string ticker, List<List<string>>? levels)
     {
-        if (!decimal.TryParse(delta.Price, NumberStyles.Number, CultureInfo.InvariantCulture, out var rawPrice) ||
+        var orders = new List<Order>();
+
+        // Kalshi leaves the side out when it has no orders
+        if (levels is null) return orders;
+
+        foreach (var level in levels)
+        {
+            if (level.Count < 2 ||
+                !decimal.TryParse(level[0], NumberStyles.Number, CultureInfo.InvariantCulture, out var price) ||
+                !decimal.TryParse(level[1], NumberStyles.Number, CultureInfo.InvariantCulture, out var shares) ||
+                shares < 0)
+            {
+                throw new FormatException($"Invalid Kalshi level for {ticker}: [{string.Join(", ", level)}]");
+            }
+
+            if (shares > 0)
+            {
+                orders.Add(new Order(price, shares));
+            }
+        }
+
+        return orders;
+    }
+
+    public OrderbookDelta KalshiOrderbookDeltaMap(KalshiOrderbookDeltaMsg delta, DateTimeOffset receivedTime)
+    {
+        if (!decimal.TryParse(delta.Price, NumberStyles.Number, CultureInfo.InvariantCulture, out var price) ||
             !decimal.TryParse(delta.FpDelta, NumberStyles.Number, CultureInfo.InvariantCulture, out var sizeDelta))
         {
             throw new FormatException($"Invalid Kalshi delta for {delta.Ticker}: price='{delta.Price}', delta='{delta.FpDelta}'");
         }
 
         bool isYes = string.Equals(delta.Side, "yes", StringComparison.OrdinalIgnoreCase);
+        bool isNo = string.Equals(delta.Side, "no", StringComparison.OrdinalIgnoreCase);
 
-        return new OrderbookDelta
+        if (!isYes && !isNo)
         {
-            Ticker = delta.Ticker,
+            throw new FormatException($"Invalid Kalshi delta for {delta.Ticker}: side='{delta.Side}'");
+        }
+
+        return new OrderbookDelta(Platform.KALSHI, delta.Ticker)
+        {
             MarketId = delta.MarketId,
             Clock = delta.Clock,
             Side = isYes ? BookSide.Bid : BookSide.Ask,
-            Price = isYes ? rawPrice : 1.0m - rawPrice,
+            Price = price, // Already a YES price for both sides
             Size = sizeDelta,
-            IsAbsoluteSize = false,
-            TimestampMs = delta.TimestampMS
+            VenueTime = ToTime(delta.TimestampMS),
+            ReceivedTime = receivedTime
         };
+    }
+
+    private DateTimeOffset? ToTime(long? timestampMs)
+    {
+        if (timestampMs is null) return null;
+        return DateTimeOffset.FromUnixTimeMilliseconds(timestampMs.Value);
     }
 }

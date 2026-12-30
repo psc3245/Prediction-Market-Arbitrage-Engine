@@ -8,32 +8,19 @@ public enum BookSide
 
 public class OrderbookDelta
 {
-    public string Ticker { get; set; }
+    public Platform Platform { get; }
+    public string Ticker { get; }
     public string? MarketId { get; set; }
     public long? Clock { get; set; }
     public decimal Price { get; set; }
-    public decimal Size { get; set; }        // Relative delta (Kalshi) or new total size (Polymarket)
-    public bool IsAbsoluteSize { get; set; } // false = Kalshi, true = Polymarket
+    public decimal Size { get; set; } // Shares added to the level, negative when removed
     public BookSide Side { get; set; }
-    public long TimestampMs { get; set; }
+    public DateTimeOffset? VenueTime { get; set; } // Null when the venue didn't send one
+    public DateTimeOffset ReceivedTime { get; set; }
 
-    public OrderbookDelta(
-        string ticker = "",
-        decimal price = 0m,
-        decimal size = 0m,
-        BookSide side = BookSide.Bid,
-        bool isAbsoluteSize = false,
-        string? marketId = null,
-        long? clock = null,
-        long timestampMs = 0)
+    public OrderbookDelta(Platform platform, string ticker)
     {
+        Platform = platform;
         Ticker = ticker;
-        Price = price;
-        Size = size;
-        Side = side;
-        IsAbsoluteSize = isAbsoluteSize;
-        MarketId = marketId;
-        Clock = clock;
-        TimestampMs = timestampMs;
     }
 }

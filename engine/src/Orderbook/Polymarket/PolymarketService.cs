@@ -1,6 +1,5 @@
 using System.Globalization;
 using Core;
-using Orderbook.Kalshi.WebSockets;
 using Orderbook.Polymarket.JSON;
 
 namespace Orderbook.Polymarket;
@@ -11,7 +10,7 @@ public class PolymarketService
     {
     }
 
-    public OrderbookSnapshot PolymarketOrderbookSnapshotMap(PolymarketOrderbookResponseJson snapshot)
+    public OrderbookSnapshot PolymarketOrderbookSnapshotMap(PolymarketOrderbookResponseJson snapshot, DateTimeOffset receivedTime)
     {
         var unwrapped = snapshot.MarketData
                         ?? throw new ArgumentNullException(nameof(snapshot.MarketData), "MarketData is null");
@@ -21,7 +20,8 @@ public class PolymarketService
         {
             foreach (var pmOrder in unwrapped.Bids)
             {
-                if (PolymarketOrderToOrder(pmOrder) is { } order)
+                var order = PolymarketOrderToOrder(pmOrder);
+                if (order.ShareQuantity > 0)
                 {
                     bids.Add(order);
                 }
@@ -33,35 +33,34 @@ public class PolymarketService
         {
             foreach (var pmOrder in unwrapped.Asks)
             {
-                if (PolymarketOrderToOrder(pmOrder) is { } order)
+                var order = PolymarketOrderToOrder(pmOrder);
+                if (order.ShareQuantity > 0)
                 {
                     asks.Add(order);
                 }
             }
         }
 
-        return new OrderbookSnapshot
+        return new OrderbookSnapshot(Platform.POLYMARKET, unwrapped.MarketSlug)
         {
-            Ticker = unwrapped.MarketSlug,
-            MarketId = null,
-            Clock = null,
+            IsTrading = unwrapped.State == "MARKET_STATE_OPEN", // Anything else, or no state, is not tradable
             Bids = bids,
-            Asks = asks
+            Asks = asks,
+            VenueTime = unwrapped.TransactTime,
+            ReceivedTime = receivedTime
         };
     }
 
-    public Order? PolymarketOrderToOrder(PolymarketOrder pmOrder)
+    // Throws on a bad level, since skipping it would leave a hole in the book
+    public Order PolymarketOrderToOrder(PolymarketOrder pmOrder)
     {
-        if (pmOrder?.Px?.Value is null || pmOrder.Qty is null)
-            return null;
-
-        if (decimal.TryParse(pmOrder.Px.Value, NumberStyles.Number, CultureInfo.InvariantCulture, out var price) &&
-            decimal.TryParse(pmOrder.Qty, NumberStyles.Number, CultureInfo.InvariantCulture, out var shares) &&
-            shares > 0)
+        if (!decimal.TryParse(pmOrder?.Px?.Value, NumberStyles.Number, CultureInfo.InvariantCulture, out var price) ||
+            !decimal.TryParse(pmOrder?.Qty, NumberStyles.Number, CultureInfo.InvariantCulture, out var shares) ||
+            shares < 0)
         {
-            return new Order(price, shares);
+            throw new FormatException($"Invalid Polymarket level: price='{pmOrder?.Px?.Value}', qty='{pmOrder?.Qty}'");
         }
 
-        return null;
+        return new Order(price, shares);
     }
 }

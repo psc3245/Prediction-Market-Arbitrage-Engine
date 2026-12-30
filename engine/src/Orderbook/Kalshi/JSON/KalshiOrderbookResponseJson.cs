@@ -11,13 +11,13 @@ public class KalshiOrderbookResponseJson<T>
     public long SubscriptionId { get; set; }
     
     [JsonPropertyName("seq")]
-    public long Sequence { get; set; }
+    public long? Sequence { get; set; }
     
     [JsonPropertyName("msg")]
     public T Message { get; set; }
     
     [JsonPropertyName("sending_ts_ms")]
-    public long Timestamp { get; set; }
+    public long? SendingTimestampMs { get; set; }
 }
 
 public class KalshiOrderbookSnapshotMsg
@@ -62,6 +62,6 @@ public class KalshiOrderbookDeltaMsg
     public string Timestamp { get; set; }
     
     [JsonPropertyName("ts_ms")]
-    public long TimestampMS { get; set; }
+    public long? TimestampMS { get; set; }
     
 }

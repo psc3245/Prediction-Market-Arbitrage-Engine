@@ -1,33 +1,32 @@
 using System.Net.WebSockets;
-using System.Text;
 using System.Text.Json;
 using Core;
-using Orderbook.Kalshi.WebSockets;
 using Org.BouncyCastle.Crypto.Parameters;
-using Org.BouncyCastle.Crypto.Signers;
 using Org.BouncyCastle.OpenSsl;
 
 namespace Orderbook.Kalshi;
 
-public class KalshiClient 
+public class KalshiClient : IMarketClient
 {
     private HttpClient _httpClient;
-    private ClientWebSocket _clientWebSocket;
     private KalshiService _kalshiService;
     private IBookUpdateSink _bookUpdateSink;
     private string _kalshiApiKeyId;
-    private string _kalshiPrivateKey;
-    public KalshiClient(string kalshiApiKeyId, string kalshiPrivateKey, IBookUpdateSink bookUpdateSink)
+    private RequestSigner _signer;
+
+    public Platform Platform => Platform.KALSHI;
+
+    // Throws if the keys are missing or bad, since reconnecting can't fix that
+    public KalshiClient(string? kalshiApiKeyId, string? kalshiPrivateKey, IBookUpdateSink bookUpdateSink)
     {
+        if (string.IsNullOrWhiteSpace(kalshiApiKeyId)) throw new Exception("User secret Kalshi:ApiKeyId is not set");
+        if (string.IsNullOrWhiteSpace(kalshiPrivateKey)) throw new Exception("User secret Kalshi:ApiPrivateKey is not set");
+
         this._httpClient = new HttpClient();
-        this._bookUpdateSink =  bookUpdateSink;
+        this._bookUpdateSink = bookUpdateSink;
         this._kalshiApiKeyId = kalshiApiKeyId;
-        this._kalshiPrivateKey = kalshiPrivateKey;
+        this._signer = new RequestSigner(ParsePrivateKey(kalshiPrivateKey));
         this._kalshiService = new KalshiService();
-    }
-    public KalshiClient()
-    {
-        this._httpClient = new HttpClient();
     }
 
     public async Task<List<string>> GetAllMarketsAsync()
@@ -37,175 +36,80 @@ public class KalshiClient
         response.EnsureSuccessStatusCode();
 
         var json = await response.Content.ReadAsStringAsync();
-        
-        var allMarkets = JsonSerializer.Deserialize<KalshiGetMarketsResponse>(json).Markets;
+        var result = JsonSerializer.Deserialize<KalshiGetMarketsResponse>(json);
+
+        if (result?.Markets == null) return new List<string>();
+
         List<string> tickers = new List<string>();
-        foreach (var market in allMarkets)
+        foreach (var market in result.Markets)
         {
             tickers.Add(market.Ticker);
         }
         return tickers;
     }
 
-    public void RegisterBooks(List<string> tickers)
-    {
-        foreach (var ticker in tickers)
-        {
-            _bookUpdateSink.RegisterBook(ticker);
-        }
-    }
-
     public async Task ConnectAndUpdateOrderbook(List<string> tickers, CancellationToken ct)
     {
-        RegisterBooks(tickers);
-        
+        var runner = new FeedRunner(
+            "Kalshi",
+            token => RunConnectionAsync(tickers, token),
+            () => _bookUpdateSink.MarkAllStale(Platform),
+            TimeSpan.FromSeconds(1));
+
+        await runner.RunAsync(ct);
+    }
+
+    private async Task RunConnectionAsync(List<string> tickers, CancellationToken ct)
+    {
         using var ws = new ClientWebSocket();
 
-        var WSParameters = PrepareWSParameters();
-        
-        ws.Options.SetRequestHeader("KALSHI-ACCESS-KEY", (string) WSParameters.GetValueOrDefault("api_key_id"));
-        ws.Options.SetRequestHeader("KALSHI-ACCESS-SIGNATURE", (string) WSParameters.GetValueOrDefault("signature"));
-        ws.Options.SetRequestHeader("KALSHI-ACCESS-TIMESTAMP", WSParameters.GetValueOrDefault("timestamp").ToString());
-        
+        long timestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+        ws.Options.KeepAliveInterval = WebSocketPump.PingInterval;
+        ws.Options.KeepAliveTimeout = WebSocketPump.PingTimeout;
+        ws.Options.SetRequestHeader("KALSHI-ACCESS-KEY", _kalshiApiKeyId);
+        ws.Options.SetRequestHeader("KALSHI-ACCESS-SIGNATURE", _signer.Sign(timestampMs, "GET", "/trade-api/ws/v2"));
+        ws.Options.SetRequestHeader("KALSHI-ACCESS-TIMESTAMP", timestampMs.ToString());
+
         using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         connectCts.CancelAfter(TimeSpan.FromSeconds(10));
-        
+
         Uri serverUri = new Uri("wss://external-api-ws.kalshi.com/trade-api/ws/v2");
-        
-        try
-        {
-            
-            // 1. Connect (aborts if timeout or externalToken triggers)
-            await ws.ConnectAsync(serverUri, connectCts.Token);
-            Console.WriteLine("Connected!");
+        await ws.ConnectAsync(serverUri, connectCts.Token);
+        Console.WriteLine("Connected to Kalshi!");
 
-            // 2. Start listening in the background using the main token
-            var receiveTask = ReceiveLoopAsync(ws, ct);
-            
-            var message = new
+        var message = new
+        {
+            id = 1,
+            cmd = "subscribe",
+            @params = new
             {
-                id = 1,
-                cmd = "subscribe",
-                @params = new
-                {
-                    channels = new[] { "orderbook_delta" },
-                    market_tickers = tickers.ToArray(),
-                }
-            };
-
-            byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(message);
-            await ws.SendAsync(bytes, WebSocketMessageType.Text, endOfMessage: true, ct);
-
-            // Wait for the receive loop to finish (or cancel)
-            await receiveTask;
-        }
-        catch (OperationCanceledException)
-        {
-            Console.WriteLine("WebSocket operation was canceled.");
-        }
-        finally
-        {
-            // 4. Cleanly close the socket if it's still open
-            if (ws.State == WebSocketState.Open || ws.State == WebSocketState.CloseReceived)
-            {
-                // Use CancellationToken.None (or a short timeout) so the close handshake finishes
-                using var closeCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-                await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "Client closing", closeCts.Token);
+                channels = new[] { "orderbook_delta" },
+                market_tickers = tickers.ToArray(),
+                use_yes_price = true, // Kalshi's default will change, and KalshiService relies on this
             }
-        }
-    }
-    
-    
-    private async Task ReceiveLoopAsync(ClientWebSocket ws, CancellationToken token)
-    {
-        var buffer = new byte[4096];
+        };
 
-        while (!token.IsCancellationRequested && ws.State == WebSocketState.Open)
-        {
-            using var ms = new MemoryStream();
-            ValueWebSocketReceiveResult result;
+        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(message);
+        await ws.SendAsync(bytes, WebSocketMessageType.Text, endOfMessage: true, ct);
 
-            // Read all frames until the full JSON message has arrived
-            do
-            {
-                result = await ws.ReceiveAsync(buffer.AsMemory(), token);
-
-                if (result.MessageType == WebSocketMessageType.Close)
-                {
-                    Console.WriteLine("Server requested close.");
-                    return;
-                }
-
-                ms.Write(buffer, 0, result.Count);
-            } while (!result.EndOfMessage);
-
-            string message = Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
-            var parsed = JsonSerializer.Deserialize<KalshiOrderbookResponseJson<JsonElement>>(message);
-
-            if (parsed is null) continue;
-
-            switch (parsed.Type)
-            {
-                case "orderbook_snapshot":
-                    var dataA = parsed.Message.Deserialize<KalshiOrderbookSnapshotMsg>();
-                    if (dataA is not null)
-                    {
-                        var snapshot = _kalshiService.KalshiOrderbookSnapshotMap(dataA);
-                        _bookUpdateSink.ProcessSnapshot(snapshot);
-                    }
-                    break;
-
-                case "orderbook_delta":
-                    var dataB = parsed.Message.Deserialize<KalshiOrderbookDeltaMsg>();
-                    if (dataB is not null)
-                    {
-                        var delta = _kalshiService.KalshiOrderbookDeltaMap(dataB);
-                        _bookUpdateSink.ProcessDelta(delta);
-                    }
-                    break;
-            }
-        }
+        var handler = new KalshiMessageHandler(_kalshiService, _bookUpdateSink);
+        var pump = new WebSocketPump(ws, handler.ProcessMessage);
+        await pump.RunAsync(ct);
     }
 
-    private Dictionary<string, object> PrepareWSParameters()
+    private Ed25519PrivateKeyParameters ParsePrivateKey(string kalshiPrivateKey)
     {
-        var returnValue = new Dictionary<string, object>();
-
-        var api_key_id = _kalshiApiKeyId;
-        if (api_key_id == null) throw new Exception("KALSHI_API_KEY_ID environment variable not set");
-        returnValue.Add("api_key_id", api_key_id);
-
-        var kalshi_private_key = _kalshiPrivateKey;
-        if (kalshi_private_key == null) throw new Exception("KALSHI_PRIVATE_KEY environment variable not set");
-        returnValue.Add("kalshi_private_key", kalshi_private_key);
-
-        // 1. Normalize literal "\n" from .env into real newlines so PemReader can parse the PKCS#8 container
-        string pemKey = kalshi_private_key.Replace("\\n", "\n");
+        // Turn literal "\n" into real newlines so PemReader can parse the PKCS#8 container
+        string pemKey = kalshiPrivateKey.Replace("\\n", "\n");
         using var reader = new StringReader(pemKey);
         var pemReader = new PemReader(reader);
-        var privateKey = (Ed25519PrivateKeyParameters)pemReader.ReadObject();
 
-        var timestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        returnValue.Add("timestamp", timestampMs);
+        if (pemReader.ReadObject() is not Ed25519PrivateKeyParameters privateKey)
+        {
+            throw new Exception("User secret Kalshi:ApiPrivateKey is not an Ed25519 private key");
+        }
 
-        // 2. Initialize the signer and feed the raw message bytes
-        var message = timestampMs + "GET" + "/trade-api/ws/v2";
-        byte[] messageBytes = Encoding.UTF8.GetBytes(message);
-        var signer = new Ed25519Signer();
-        signer.Init(true, privateKey);
-        signer.BlockUpdate(messageBytes, 0, messageBytes.Length);
-
-        // 3. Generate the 64-byte signature and convert to Base64 string for the HTTP header
-        byte[] signatureBytes = signer.GenerateSignature();
-        string signatureBase64 = Convert.ToBase64String(signatureBytes);
-        returnValue.Add("signature", signatureBase64);
-
-        return returnValue;
-    }
-
-
-    public string ConstructOrderbookUrlFromTicker(string ticker)
-    {
-        return "https://external-api.kalshi.com/trade-api/v2/markets/" + ticker + "/orderbook";
+        return privateKey;
     }
 }

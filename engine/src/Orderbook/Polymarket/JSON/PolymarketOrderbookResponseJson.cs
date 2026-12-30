@@ -29,7 +29,7 @@ public class MarketData
     public string State { get; set; }
 
     [JsonPropertyName("transactTime")]
-    public DateTimeOffset TransactTime { get; set; }
+    public DateTimeOffset? TransactTime { get; set; }
 }
 
 public class PolymarketOrder
